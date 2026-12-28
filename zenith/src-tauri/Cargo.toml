@@ -1,6 +1,6 @@
 [package]
 name = "zenith"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zenith — Floating Optical Glass Dynamic Island HUD (Horizon Suite)"
 authors = ["Horizon"]
 license = "MIT"
