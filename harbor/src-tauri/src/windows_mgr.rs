@@ -324,11 +324,21 @@ mod win_impl {
         }
     }
 
+    static LAST_EXTERNAL_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
     pub fn list_open_windows() -> Vec<WindowItem> {
         unsafe {
+            let own_pid = std::process::id();
             let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                if fg_pid != 0 && fg_pid != own_pid {
+                    LAST_EXTERNAL_FG.store(fg.0 as isize, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let mut ctx = EnumContext {
-                own_pid: std::process::id(),
+                own_pid,
                 fg_hwnd: fg.0 as isize,
                 items: Vec::new(),
             };
@@ -397,11 +407,27 @@ mod win_impl {
     pub fn focus_or_toggle(hwnd_val: isize) {
         let hwnd = HWND(hwnd_val as *mut _);
         unsafe {
+            if IsIconic(hwnd).as_bool() {
+                force_foreground(hwnd);
+                LAST_EXTERNAL_FG.store(hwnd_val, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             let fg = GetForegroundWindow();
-            if fg.0 as isize == hwnd_val && !IsIconic(hwnd).as_bool() {
+            let mut fg_pid = 0u32;
+            if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            }
+            let own_pid = std::process::id();
+            let is_active_target = fg.0 as isize == hwnd_val
+                || (fg_pid == own_pid
+                    && LAST_EXTERNAL_FG.load(std::sync::atomic::Ordering::Relaxed) == hwnd_val);
+
+            if is_active_target {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                LAST_EXTERNAL_FG.store(0, std::sync::atomic::Ordering::Relaxed);
             } else {
                 force_foreground(hwnd);
+                LAST_EXTERNAL_FG.store(hwnd_val, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -409,6 +435,7 @@ mod win_impl {
     pub fn focus_only(hwnd_val: isize) {
         let hwnd = HWND(hwnd_val as *mut _);
         force_foreground(hwnd);
+        LAST_EXTERNAL_FG.store(hwnd_val, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn close_win(hwnd_val: isize) {

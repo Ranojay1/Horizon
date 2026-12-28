@@ -10,6 +10,13 @@ import { readPersistentItem, writePersistentItem } from '../utils/persistentStor
 
 const SETTINGS_KEY = 'freedock.settings.v1'
 const PINNED_KEY = 'freedock.pinned.v1'
+const CUSTOM_ICONS_KEY = 'freedock.customIcons.v1'
+
+function loadCustomIcons(): Record<string, string> {
+  const parsed = readPersistentItem<unknown>(CUSTOM_ICONS_KEY)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  return parsed as Record<string, string>
+}
 
 function loadSettings(): DockSettings {
   const parsed = readPersistentItem<Partial<DockSettings>>(SETTINGS_KEY)
@@ -25,6 +32,7 @@ function loadPinned(): PinnedApp[] | null {
 export function useDockSettings() {
   const [settings, setSettings] = useState<DockSettings>(loadSettings)
   const [pinned, setPinned] = useState<PinnedApp[]>(() => loadPinned() ?? [])
+  const [customIcons, setCustomIcons] = useState<Record<string, string>>(loadCustomIcons)
 
   // First-run auto-import of Windows Taskbar pinned apps, OR refresh clean icons (no shortcut arrows)
   useEffect(() => {
@@ -230,6 +238,26 @@ export function useDockSettings() {
     }
   }, [savePinned])
 
+  const setCustomIcon = useCallback((appId: string, dataUrl: string) => {
+    const key = appId.toLowerCase()
+    setCustomIcons((prev) => {
+      const next = { ...prev, [key]: dataUrl }
+      writePersistentItem(CUSTOM_ICONS_KEY, next)
+      return next
+    })
+  }, [])
+
+  const removeCustomIcon = useCallback((appId: string) => {
+    const key = appId.toLowerCase()
+    setCustomIcons((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      writePersistentItem(CUSTOM_ICONS_KEY, next)
+      return next
+    })
+  }, [])
+
   return {
     settings,
     updateSetting,
@@ -241,5 +269,8 @@ export function useDockSettings() {
     movePinned,
     movePinnedToIndex,
     reimportWindowsPinned,
+    customIcons,
+    setCustomIcon,
+    removeCustomIcon,
   }
 }

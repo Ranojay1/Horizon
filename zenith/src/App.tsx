@@ -12,6 +12,7 @@ import {
 } from 'framer-motion'
 import {
   Bell,
+  BellRing,
   Bluetooth,
   CalendarClock,
   ChevronDown,
@@ -33,11 +34,13 @@ import {
   Phone,
   PhoneOff,
   Play,
+  RotateCcw,
   Settings,
   SkipBack,
   SkipForward,
   Sparkles,
   Speaker,
+  Square,
   Timer,
   Upload,
   Video,
@@ -61,7 +64,7 @@ import { TimersTab } from './components/TimersTab'
 import { useCalendarEvents } from './hooks/useCalendarEvents'
 import { useLyrics } from './hooks/useLyrics'
 import { type JellyPreset, type WidgetId, useSettings } from './hooks/useSettings'
-import { formatCountdown, useTimers } from './hooks/useTimers'
+import { formatCountdown, formatStopwatch, useTimers } from './hooks/useTimers'
 import { readPersistentItem, writePersistentItem } from './utils/persistentStore'
 import {
   playIncomingCallSound,
@@ -70,11 +73,12 @@ import {
 } from './utils/sound'
 
 type PageId = WidgetId
-type QuickPageId = 'call' | 'music'
+type QuickPageId = 'call' | 'music' | 'timers'
 
 const QUICK_LABELS: Record<QuickPageId, string> = {
   call: 'Llamada',
   music: 'Música',
+  timers: 'Temporizador',
 }
 
 const PAGES: { id: PageId; label: string; shortLabel: string }[] = [
@@ -152,6 +156,7 @@ const NOTIF_H = 76
 const INCOMING_CALL_H = 144
 const CALL_PANEL_H = 136
 const CALL_PANEL_AVATARS_H = 178
+const TIMER_PANEL_H = 148
 const MUSIC_PANEL_H = 160
 const MUSIC_PANEL_LYRIC_H = 222
 const QUICK_DOTS_EXTRA_H = 22
@@ -491,9 +496,12 @@ export function App() {
     [settings.jellyPreset],
   )
 
-  const timer = useTimers(() => {
-    playTimerCompleteSound(settings.notificationSoundVolume)
-  })
+  const timer = useTimers(
+    () => {
+      playTimerCompleteSound(settings.notificationSoundVolume)
+    },
+    expanded && activePageId === 'timers',
+  )
 
   const handleAgyTimerAction = useCallback(
     (act: TimerActionBridge) => {
@@ -576,8 +584,17 @@ export function App() {
   const showMusicInPill = musicActive && !showCallInPill
   const showCompactCallChip = isCallActive && !showCallInPill
   const showCompactMusicChip = musicActive && !showMusicInPill
+  const isTimerActive =
+    timer.status === 'running' || timer.status === 'paused' || timer.status === 'finished'
+  const isStopwatchActive =
+    timer.stopwatchStatus === 'running' || timer.stopwatchStatus === 'paused'
+  const showTimerChip = isTimerActive || isStopwatchActive
+
   const quickPages = useMemo<QuickPageId[]>(() => {
     const pages: QuickPageId[] = []
+    if (timer.status === 'finished') {
+      pages.push('timers')
+    }
     if (settings.hudConflictPriority === 'music') {
       if (musicActive) pages.push('music')
       if (isCallActive) pages.push('call')
@@ -585,8 +602,18 @@ export function App() {
       if (isCallActive) pages.push('call')
       if (musicActive) pages.push('music')
     }
+    if (timer.status !== 'finished' && (isTimerActive || isStopwatchActive)) {
+      pages.push('timers')
+    }
     return pages
-  }, [isCallActive, musicActive, settings.hudConflictPriority])
+  }, [
+    isCallActive,
+    musicActive,
+    settings.hudConflictPriority,
+    isTimerActive,
+    isStopwatchActive,
+    timer.status,
+  ])
   const showIncomingCall = !expanded && Boolean(incomingCall)
   const showQuickPanel =
     !expanded && !showIncomingCall && quickPanelOpen && quickPages.length > 0
@@ -645,8 +672,6 @@ export function App() {
     () => notifHistory.reduce((acc, n) => acc + (n.unread ? 1 : 0), 0),
     [notifHistory],
   )
-  const showTimerChip =
-    timer.status === 'running' || timer.status === 'paused' || timer.status === 'finished'
   const btExtraW =
     (showTimerChip ? 66 : 0) +
     (showCompactCallChip ? 30 : 0) +
@@ -697,9 +722,11 @@ export function App() {
           ? hasDiscordAvatars
             ? CALL_PANEL_AVATARS_H
             : CALL_PANEL_H
-          : showMusicPanelLyric
-            ? MUSIC_PANEL_LYRIC_H
-            : MUSIC_PANEL_H) + quickDotsExtra
+          : effectiveQuickId === 'timers'
+            ? TIMER_PANEL_H
+            : showMusicPanelLyric
+              ? MUSIC_PANEL_LYRIC_H
+              : MUSIC_PANEL_H) + quickDotsExtra
       : showNotifBanner
         ? NOTIF_H
         : PILL_H
@@ -988,6 +1015,18 @@ export function App() {
     [quickPages, quickTrackX, clearHoverExpandTimer],
   )
 
+  const prevTimerStatusRef = useRef(timer.status)
+  useEffect(() => {
+    const prev = prevTimerStatusRef.current
+    prevTimerStatusRef.current = timer.status
+    if (timer.status === 'finished' && prev !== 'finished') {
+      setHudVisible(true)
+      if (!expandedRef.current) {
+        setQuickPanel(true, 'timers')
+      }
+    }
+  }, [timer.status, setQuickPanel])
+
   const goToQuickPage = useCallback(
     (nextIndex: number, instant = false) => {
       if (quickPages.length === 0) return
@@ -1023,13 +1062,14 @@ export function App() {
   }, [quickPages, quickPanelOpen, quickTrackX])
 
   useEffect(() => {
-    const callVis = showQuickPanel && effectiveQuickId === 'call'
+    const callOrTimerVis =
+      showQuickPanel && (effectiveQuickId === 'call' || effectiveQuickId === 'timers')
     const musicVis = showQuickPanel && effectiveQuickId === 'music'
     if (musicVis) {
       void invoke('set_music_panel_visible', { visible: true }).catch(() => {})
       void invoke('set_call_panel_visible', { visible: false }).catch(() => {})
     } else {
-      void invoke('set_call_panel_visible', { visible: callVis }).catch(() => {})
+      void invoke('set_call_panel_visible', { visible: callOrTimerVis }).catch(() => {})
       void invoke('set_music_panel_visible', { visible: false }).catch(() => {})
     }
   }, [showQuickPanel, effectiveQuickId])
@@ -2318,7 +2358,7 @@ export function App() {
                             </motion.button>
                           </div>
                         </div>
-                      ) : (
+                      ) : qid === 'music' ? (
                         <div className="flex h-full w-full flex-col justify-between">
                           {/* Header row */}
                           <div className="flex items-center justify-between gap-2.5">
@@ -2403,14 +2443,14 @@ export function App() {
                                 title="Ver letra completa"
                                 className="relative flex h-[64px] w-full cursor-pointer flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/[0.1] bg-black/28 px-3.5 py-2 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-md transition hover:border-white/20 hover:bg-black/36"
                               >
-                                <AnimatePresence mode="wait" initial={false}>
+                                <AnimatePresence initial={false}>
                                   <motion.div
                                     key={`${lyricsState.activeIndex}-${lyricsState.currentLine ?? 'intro'}`}
-                                    initial={{ opacity: 0, y: 8, filter: 'blur(4px)' }}
-                                    animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-                                    exit={{ opacity: 0, y: -8, filter: 'blur(4px)' }}
-                                    transition={{ type: 'spring', stiffness: 320, damping: 24 }}
-                                    className="flex w-full flex-col items-center justify-center gap-0.5"
+                                    initial={{ opacity: 0, y: 22 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    exit={{ opacity: 0, y: -22 }}
+                                    transition={{ type: 'spring', stiffness: 340, damping: 28 }}
+                                    className="absolute inset-x-3.5 flex flex-col items-center justify-center gap-0.5"
                                   >
                                     <span
                                       className={`font-display line-clamp-2 w-full text-[13px] font-semibold leading-tight tracking-tight ${
@@ -2484,6 +2524,234 @@ export function App() {
                               <SkipForward className="h-4 w-4" />
                             </motion.button>
                           </div>
+                        </div>
+                      ) : (
+                        <div className="flex h-full w-full flex-col justify-between">
+                          {timer.status === 'finished' ? (
+                            <>
+                              <div className="flex items-center justify-between gap-2.5">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <div className="flex h-10 w-10 shrink-0 animate-pulse items-center justify-center rounded-[13px] border border-red-400/40 bg-red-500/20 text-red-300 shadow-[0_6px_16px_rgba(239,68,68,0.25)]">
+                                    <BellRing className="h-[18px] w-[18px]" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="font-display truncate text-[13.5px] font-semibold tracking-tight text-white">
+                                      Temporizador terminado
+                                    </div>
+                                    <div className="mt-0.5 truncate text-[11px] text-red-200/80">
+                                      {timer.label}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span className="font-mono-chip shrink-0 text-sm font-semibold tabular-nums text-red-300">
+                                  00:00
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <motion.button
+                                  whileTap={{ scale: 0.94 }}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    timer.stop()
+                                    setQuickPanel(false)
+                                  }}
+                                  className="flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-red-400/40 bg-red-500 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(239,68,68,0.38)] transition hover:bg-red-400"
+                                >
+                                  <Square className="h-3.5 w-3.5 fill-current" />
+                                  <span>Parar</span>
+                                </motion.button>
+                                <motion.button
+                                  whileTap={{ scale: 0.94 }}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    timer.addSeconds(60)
+                                  }}
+                                  className="flex h-9 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-white/[0.08] px-3.5 text-xs font-medium text-white/90 transition hover:bg-white/16"
+                                >
+                                  +1 min
+                                </motion.button>
+                              </div>
+                            </>
+                          ) : isTimerActive ? (
+                            <>
+                              <div className="flex items-center justify-between gap-2.5">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <div
+                                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border ${
+                                      timer.status === 'paused'
+                                        ? 'border-amber-400/35 bg-amber-500/18 text-amber-200'
+                                        : 'border-[#34D399]/35 bg-[#34D399]/18 text-[#34D399]'
+                                    }`}
+                                  >
+                                    <Timer className="h-[18px] w-[18px]" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="font-display truncate text-[13.5px] font-semibold tracking-tight text-white">
+                                      {timer.label}
+                                    </div>
+                                    <div className="mt-0.5 text-[11px] text-white/55">
+                                      {timer.status === 'paused' ? 'En pausa' : 'Temporizador activo'}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <span className="font-mono-chip text-base font-semibold tabular-nums text-white">
+                                    {formatCountdown(timer.remainingMs)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      toggleExpand(true, 'timers')
+                                    }}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                    title="Abrir temporizadores"
+                                  >
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setQuickPanel(false)
+                                    }}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                    title="Contraer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <motion.button
+                                  whileTap={{ scale: 0.94 }}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    timer.togglePlayPause()
+                                  }}
+                                  className="flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-white/20 bg-white text-xs font-semibold text-[#0B0C10] transition hover:bg-white/90"
+                                >
+                                  {timer.status === 'running' ? (
+                                    <>
+                                      <Pause className="h-3.5 w-3.5 fill-current" />
+                                      <span>Pausar</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Play className="h-3.5 w-3.5 fill-current" />
+                                      <span>Reanudar</span>
+                                    </>
+                                  )}
+                                </motion.button>
+                                <motion.button
+                                  whileTap={{ scale: 0.94 }}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    timer.stop()
+                                    if (!isStopwatchActive) setQuickPanel(false)
+                                  }}
+                                  className="flex h-9 w-11 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-white/[0.08] text-white/85 transition hover:bg-red-500/25 hover:text-red-200"
+                                  title="Parar temporizador"
+                                >
+                                  <Square className="h-3.5 w-3.5 fill-current" />
+                                </motion.button>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="flex items-center justify-between gap-2.5">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <div
+                                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border ${
+                                      timer.stopwatchStatus === 'paused'
+                                        ? 'border-amber-400/35 bg-amber-500/18 text-amber-200'
+                                        : 'border-[#34D399]/35 bg-[#34D399]/18 text-[#34D399]'
+                                    }`}
+                                  >
+                                    <Timer className="h-[18px] w-[18px]" />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="font-display truncate text-[13.5px] font-semibold tracking-tight text-white">
+                                      Cronómetro
+                                    </div>
+                                    <div className="mt-0.5 text-[11px] text-white/55">
+                                      {timer.stopwatchStatus === 'paused' ? 'En pausa' : 'En marcha'}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <span className="font-mono-chip text-base font-semibold tabular-nums text-white">
+                                    {formatStopwatch(timer.stopwatchElapsedMs).main}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      toggleExpand(true, 'timers')
+                                    }}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                    title="Abrir cronómetro"
+                                  >
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setQuickPanel(false)
+                                    }}
+                                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                    title="Contraer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <motion.button
+                                  whileTap={{ scale: 0.94 }}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    timer.toggleStopwatch()
+                                  }}
+                                  className="flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-white/20 bg-white text-xs font-semibold text-[#0B0C10] transition hover:bg-white/90"
+                                >
+                                  {timer.stopwatchStatus === 'running' ? (
+                                    <>
+                                      <Pause className="h-3.5 w-3.5 fill-current" />
+                                      <span>Pausar</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Play className="h-3.5 w-3.5 fill-current" />
+                                      <span>Reanudar</span>
+                                    </>
+                                  )}
+                                </motion.button>
+                                <motion.button
+                                  whileTap={{ scale: 0.94 }}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    timer.resetStopwatch()
+                                    setQuickPanel(false)
+                                  }}
+                                  className="flex h-9 w-11 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-white/[0.08] text-white/85 transition hover:bg-red-500/25 hover:text-red-200"
+                                  title="Reiniciar cronómetro"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </motion.button>
+                              </div>
+                            </>
+                          )}
                         </div>
                       )}
                     </QuickSlide>
@@ -2661,20 +2929,26 @@ export function App() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      toggleExpand(true, 'timers')
+                      setQuickPanel(true, 'timers')
                     }}
-                    title={`${timer.label} · Abrir temporizadores`}
+                    title={
+                      isTimerActive
+                        ? `${timer.label} · Abrir controles`
+                        : 'Cronómetro · Abrir controles'
+                    }
                     className={`flex cursor-pointer items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition ${
                       timer.status === 'finished'
                         ? 'animate-pulse border-red-400/45 bg-red-500/22 text-red-200 hover:bg-red-500/32'
-                        : timer.status === 'paused'
+                        : timer.status === 'paused' || (!isTimerActive && timer.stopwatchStatus === 'paused')
                           ? 'border-amber-400/35 bg-amber-500/16 text-amber-200 hover:bg-amber-500/26'
                           : 'border-[#34D399]/35 bg-[#34D399]/16 text-[#34D399] hover:bg-[#34D399]/28'
                     }`}
                   >
                     <Timer className="h-2.5 w-2.5 shrink-0" />
                     <span className="font-mono-chip tabular-nums">
-                      {formatCountdown(timer.remainingMs)}
+                      {isTimerActive
+                        ? formatCountdown(timer.remainingMs)
+                        : formatStopwatch(timer.stopwatchElapsedMs).main}
                     </span>
                   </button>
                 )}
@@ -2897,8 +3171,8 @@ export function App() {
           className="absolute top-0 z-10 flex-col px-4 pt-3 pb-3"
         >
           {/* Windows 11 Fluent 2 Top Tab Bar */}
-          <div className="mb-2.5 flex items-center justify-between gap-1 border-b border-white/[0.08] pb-2">
-            <div className="flex min-w-0 items-center gap-0.5">
+          <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-white/[0.08] pb-2">
+            <div className="flex min-w-0 flex-1 items-center justify-evenly gap-1">
               {visiblePages.map((p, idx) => {
                 const isActive = idx === pageIndex
                 const isMusicLive =
@@ -2926,7 +3200,7 @@ export function App() {
                     onClick={() => goToPage(idx)}
                     title={p.label}
                     aria-label={p.label}
-                    className={`relative flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                    className={`relative flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
                       isActive
                         ? 'bg-white/[0.08] text-white'
                         : 'text-[#a1a8b5] hover:bg-white/[0.05] hover:text-white/90'
@@ -2938,7 +3212,6 @@ export function App() {
                     >
                       {renderPageTabIcon(p.id)}
                     </span>
-                    <span>{p.shortLabel}</span>
                     {badgeCount !== null && (
                       <span className="rounded-full bg-white/[0.1] px-1 text-[9.5px] font-semibold tabular-nums text-white/75">
                         {badgeCount}

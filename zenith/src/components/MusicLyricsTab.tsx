@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { motion } from 'framer-motion'
+import { animate, motion } from 'framer-motion'
 import { Disc3, Minus, Music2, Pause, Play, Plus, RefreshCw, SkipBack, SkipForward } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import type { LrcLine, LyricsResult } from '../hooks/useLyrics'
@@ -44,8 +44,9 @@ export function MusicLyricsTab({
   isActiveView,
 }: Props) {
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null)
+  const scrollAnimRef = useRef<{ stop: () => void } | null>(null)
 
-  const scrollToActive = (behavior: ScrollBehavior) => {
+  const scrollToActive = (smooth: boolean) => {
     const container = lyricsScrollRef.current
     if (activeIndex < 0 || !container) return
     const activeEl = container.querySelector<HTMLElement>(`[data-line-index="${activeIndex}"]`)
@@ -53,26 +54,41 @@ export function MusicLyricsTab({
     const cRect = container.getBoundingClientRect()
     const eRect = activeEl.getBoundingClientRect()
     if (cRect.height <= 0) return
-    const targetTop =
-      container.scrollTop + (eRect.top - cRect.top) - cRect.height / 2 + eRect.height / 2
-    container.scrollTo({ top: Math.max(0, targetTop), behavior })
+    const targetTop = Math.max(
+      0,
+      container.scrollTop + (eRect.top - cRect.top) - cRect.height / 2 + eRect.height / 2,
+    )
+    scrollAnimRef.current?.stop()
+    if (!smooth) {
+      container.scrollTop = targetTop
+      return
+    }
+    scrollAnimRef.current = animate(container.scrollTop, targetTop, {
+      type: 'spring',
+      stiffness: 280,
+      damping: 28,
+      onUpdate: (v) => {
+        container.scrollTop = v
+      },
+    })
   }
 
   useEffect(() => {
     if (!isActiveView) return
-    const raf = requestAnimationFrame(() => scrollToActive('smooth'))
+    const raf = requestAnimationFrame(() => scrollToActive(true))
     return () => cancelAnimationFrame(raf)
   }, [activeIndex, syncedLines.length, isActiveView])
 
   useEffect(() => {
     if (!isActiveView) return
-    const t1 = window.setTimeout(() => scrollToActive('auto'), 60)
-    const t2 = window.setTimeout(() => scrollToActive('smooth'), 260)
-    const t3 = window.setTimeout(() => scrollToActive('smooth'), 520)
+    const t1 = window.setTimeout(() => scrollToActive(false), 60)
+    const t2 = window.setTimeout(() => scrollToActive(true), 260)
+    const t3 = window.setTimeout(() => scrollToActive(true), 520)
     return () => {
       window.clearTimeout(t1)
       window.clearTimeout(t2)
       window.clearTimeout(t3)
+      scrollAnimRef.current?.stop()
     }
   }, [isActiveView])
 
@@ -241,24 +257,22 @@ export function MusicLyricsTab({
                 const isActive = i === activeIndex
                 const isPast = i < activeIndex
                 return (
-                  <motion.div
+                  <div
                     key={`${line.time}-${i}`}
                     data-line-index={i}
                     onClick={() => onSeek(line.time)}
-                    animate={{
-                      scale: isActive ? 1.03 : 1,
-                      opacity: isActive ? 1 : distance === 1 ? 0.55 : isPast ? 0.22 : 0.34,
-                      filter: isActive ? 'blur(0px)' : distance >= 3 ? 'blur(1px)' : 'blur(0px)',
+                    style={{
+                      transform: isActive ? 'scale(1.03)' : 'scale(1)',
+                      opacity: isActive ? 1 : distance === 1 ? 0.58 : isPast ? 0.24 : 0.36,
                     }}
-                    transition={{ type: 'spring', stiffness: 300, damping: 24 }}
-                    className={`cursor-pointer rounded-xl px-3 py-0.5 text-pretty leading-snug transition-colors hover:bg-white/[0.04] hover:opacity-100 ${
+                    className={`cursor-pointer rounded-xl px-3 py-0.5 text-pretty leading-snug transition-[transform,opacity,color,background-color] duration-300 ease-out hover:bg-white/[0.04] hover:opacity-100 ${
                       isActive
                         ? 'font-display text-[15.5px] font-semibold tracking-tight text-white'
                         : 'text-[12.5px] font-medium text-white/80'
                     }`}
                   >
                     {line.text}
-                  </motion.div>
+                  </div>
                 )
               })}
             </div>

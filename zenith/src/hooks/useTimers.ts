@@ -74,7 +74,7 @@ export function formatStopwatch(ms: number): { main: string; centis: string } {
   return { main, centis: String(centis).padStart(2, '0') }
 }
 
-export function useTimers(onComplete?: () => void) {
+export function useTimers(onComplete?: () => void, highPrecisionStopwatch = false) {
   const [mode, setMode] = useState<TimerMode>('countdown')
   const [presets, setPresets] = useState<TimerPreset[]>(loadSavedPresets)
 
@@ -123,11 +123,11 @@ export function useTimers(onComplete?: () => void) {
     }
 
     tick()
-    const id = window.setInterval(tick, 200)
+    const id = window.setInterval(tick, 500)
     return () => window.clearInterval(id)
   }, [status, endAtMs])
 
-  // Stopwatch tick
+  // Stopwatch tick (1Hz when collapsed/idle-tab, 25Hz only when stopwatch tab is actively visible)
   useEffect(() => {
     if (stopwatchStatus !== 'running') return
     const tick = () => {
@@ -135,9 +135,10 @@ export function useTimers(onComplete?: () => void) {
       setStopwatchElapsedMs(swAccumulatedRef.current + (Date.now() - swStartEpochRef.current))
     }
     tick()
-    const id = window.setInterval(tick, 40)
+    const intervalMs = highPrecisionStopwatch && mode === 'stopwatch' ? 40 : 1000
+    const id = window.setInterval(tick, intervalMs)
     return () => window.clearInterval(id)
-  }, [stopwatchStatus])
+  }, [stopwatchStatus, highPrecisionStopwatch, mode])
 
   const start = useCallback(() => {
     const ms = remainingMs > 0 && status !== 'finished' ? remainingMs : totalMs

@@ -155,6 +155,9 @@ export function App() {
     unpinApp,
     movePinnedToIndex,
     reimportWindowsPinned,
+    customIcons,
+    setCustomIcon,
+    removeCustomIcon,
   } = useDockSettings()
 
   const [windows, setWindows] = useState<WindowItem[]>([])
@@ -418,7 +421,7 @@ export function App() {
         name: p.name,
         launchPath: p.launch_path,
         exePath: p.exe_path || matched[0]?.exe_path || '',
-        icon: p.icon || matched[0]?.icon || null,
+        icon: customIcons[pIdLower] || p.icon || matched[0]?.icon || null,
         pinned: true,
         windows: matched,
         isFocused: matched.some((w) => w.is_focused),
@@ -429,18 +432,20 @@ export function App() {
     const runningMap = new Map<string, DockEntry>()
     for (const w of windows) {
       if (usedWindowHwnds.has(w.hwnd)) continue
+      const wIdLower = w.app_id.toLowerCase()
+      const customIcon = customIcons[wIdLower]
       const existing = runningMap.get(w.app_id)
       if (existing) {
         existing.windows.push(w)
         if (w.is_focused) existing.isFocused = true
-        if (!existing.icon && w.icon) existing.icon = w.icon
+        if (!existing.icon && (customIcon || w.icon)) existing.icon = customIcon || w.icon
       } else {
         runningMap.set(w.app_id, {
           id: w.app_id,
           name: w.app_name,
           launchPath: w.launch_path || w.exe_path,
           exePath: w.exe_path,
-          icon: w.icon,
+          icon: customIcon || w.icon,
           pinned: false,
           windows: [w],
           isFocused: w.is_focused,
@@ -453,7 +458,7 @@ export function App() {
       runningEntries: Array.from(runningMap.values()),
       pinnedIds: pIds,
     }
-  }, [pinned, windows])
+  }, [pinned, windows, customIcons])
 
   const allEntries = useMemo(
     () => [...pinnedEntries, ...runningEntries],
@@ -665,10 +670,33 @@ export function App() {
     void invoke('focus_window', { hwnd: nextWin.hwnd }).catch(() => {})
   }
 
+  const handleCaptureGuard = useCallback((capturing: boolean) => {
+    captureGuardRef.current = capturing
+  }, [])
+
+  const handleDockItemQuickKill = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    entry: DockEntry,
+  ) => {
+    if (!settings.quickKillEnabled) return
+    if (e.button !== settings.quickKillButton) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (entry.windows.length === 0) return
+    const pids = entry.windows.map((w) => w.pid)
+    void invoke('kill_process', { pids }).catch(() => {})
+    setHovered(null)
+    setContextMenu(null)
+  }
+
   const handleDockItemContextMenu = (
     e: React.MouseEvent<HTMLButtonElement>,
     entry: DockEntry,
   ) => {
+    if (settings.quickKillEnabled && settings.quickKillButton === 2) {
+      handleDockItemQuickKill(e, entry)
+      return
+    }
     e.preventDefault()
     e.stopPropagation()
     if (dragState) return
@@ -933,19 +961,22 @@ export function App() {
                           onPinApp={(app: PinnedApp) => pinApp(app)}
                           onUnpinApp={unpinApp}
                           onClose={closeActivePanel}
-                          onCaptureGuard={(c) => {
-                            captureGuardRef.current = c
-                          }}
+                          onCaptureGuard={handleCaptureGuard}
                         />
                       )}
 
                       {activePanel === 'settings' && (
                         <SettingsPanel
                           settings={settings}
+                          entries={allEntries}
+                          customIcons={customIcons}
+                          onSetCustomIcon={setCustomIcon}
+                          onRemoveCustomIcon={removeCustomIcon}
                           onUpdate={updateSetting}
                           onReset={resetSettings}
                           onReimportPinned={() => void reimportWindowsPinned()}
                           onClose={closeActivePanel}
+                          onCaptureGuard={handleCaptureGuard}
                         />
                       )}
 
@@ -1325,6 +1356,16 @@ export function App() {
                   shiftX={shiftX}
                   snapResetX={snapResetX}
                   onPointerDown={(e) => startDockItemDrag(e, entry, 'pinned', idx)}
+                  onMouseDown={(e) => {
+                    if (
+                      settings.quickKillEnabled &&
+                      e.button === settings.quickKillButton &&
+                      e.button !== 2
+                    ) {
+                      e.preventDefault()
+                    }
+                  }}
+                  onAuxClick={(e) => handleDockItemQuickKill(e, entry)}
                   onClick={(e) => handleDockItemClick(e, entry)}
                   onContextMenu={(e) => handleDockItemContextMenu(e, entry)}
                   onMouseEnter={(el) => {
@@ -1379,6 +1420,16 @@ export function App() {
                             isDraggingThis && dragState?.targetIndex !== null
                           }
                           onPointerDown={(e) => startDockItemDrag(e, entry, 'running', idx)}
+                          onMouseDown={(e) => {
+                            if (
+                              settings.quickKillEnabled &&
+                              e.button === settings.quickKillButton &&
+                              e.button !== 2
+                            ) {
+                              e.preventDefault()
+                            }
+                          }}
+                          onAuxClick={(e) => handleDockItemQuickKill(e, entry)}
                           onClick={(e) => handleDockItemClick(e, entry)}
                           onContextMenu={(e) => handleDockItemContextMenu(e, entry)}
                           onMouseEnter={(el) => {
@@ -1594,6 +1645,8 @@ function DockIconButton({
   snapResetX = false,
   pinDropHighlight = false,
   onPointerDown,
+  onMouseDown,
+  onAuxClick,
   onClick,
   onContextMenu,
   onMouseEnter,
@@ -1611,6 +1664,8 @@ function DockIconButton({
   snapResetX?: boolean
   pinDropHighlight?: boolean
   onPointerDown?: (e: React.PointerEvent<HTMLButtonElement>) => void
+  onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void
+  onAuxClick?: (e: React.MouseEvent<HTMLButtonElement>) => void
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void
   onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void
   onMouseEnter: (el: HTMLButtonElement) => void
@@ -1638,6 +1693,8 @@ function DockIconButton({
             : { x: REORDER_SPRING, y: spring, scale: spring }
       }
       onPointerDown={onPointerDown}
+      onMouseDown={onMouseDown}
+      onAuxClick={onAuxClick}
       onClick={onClick}
       onContextMenu={onContextMenu}
       onMouseEnter={(e) => onMouseEnter(e.currentTarget)}

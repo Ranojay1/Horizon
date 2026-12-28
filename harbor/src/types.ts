@@ -99,6 +99,8 @@ export interface DockSettings {
   showVolumeControl: boolean
   showDndControl: boolean
   showPhoneLink: boolean
+  quickKillEnabled: boolean
+  quickKillButton: number
 }
 
 export const DEFAULT_DOCK_SETTINGS: DockSettings = {
@@ -114,4 +116,6 @@ export const DEFAULT_DOCK_SETTINGS: DockSettings = {
   showVolumeControl: true,
   showDndControl: true,
   showPhoneLink: true,
+  quickKillEnabled: false,
+  quickKillButton: 1,
 }
