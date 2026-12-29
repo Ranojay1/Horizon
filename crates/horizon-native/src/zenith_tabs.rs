@@ -3,7 +3,6 @@ use crate::zenith_view::{ZenithAction, ZenithView};
 use chrono::{Datelike, Local, NaiveDate};
 use horizon_core::calendar::upcoming_events_for_today;
 use horizon_core::icons;
-use horizon_core::media::active_lyric_index;
 use horizon_core::system_stats::weather_description_es;
 use horizon_core::timers::{TimerMode, TimerStatus, format_hms, format_stopwatch_ms};
 use horizon_ui::color::Color;
@@ -401,31 +400,39 @@ pub fn render_music_tab(
 
     if !snap.lyrics.lines.is_empty() {
         let lines = &snap.lyrics.lines;
-        let active_idx = active_lyric_index(lines, snap.media.position_secs).unwrap_or(0);
+        let scroll_pos = view.lyric_scroll_idx.value;
         let row_h = 22.0;
-        let visible_rows = (lyr_area.h / row_h).floor() as usize;
-        let half = visible_rows / 2;
-        let start = active_idx.saturating_sub(half);
-        for slot in 0..visible_rows.max(1) {
-            let idx = start + slot;
-            let Some(line) = lines.get(idx) else {
-                break;
-            };
-            let dist = idx.abs_diff(active_idx);
-            let is_cur = dist == 0;
-            let alpha_mult = match dist {
-                0 => 1.0,
-                1 => 0.56,
-                2 => 0.34,
-                _ => 0.20,
-            };
-            let r = Rect::new(lyr_area.x, lyr_area.y + slot as f32 * row_h, lyr_area.w, row_h);
+        let center_y = lyr_area.center_y();
+        let start_idx = (scroll_pos.floor() as isize - 4).max(0) as usize;
+        let end_idx = (scroll_pos.ceil() as usize + 4).min(lines.len().saturating_sub(1));
+        gpu.push_clip(lyr_area);
+        for (idx, line) in lines
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .take(end_idx.saturating_sub(start_idx) + 1)
+        {
+            let delta = idx as f32 - scroll_pos;
+            let y = center_y + delta * row_h - row_h * 0.5;
+            if y + row_h < lyr_area.y - row_h || y > lyr_area.bottom() + row_h {
+                continue;
+            }
+            let dist = delta.abs();
+            let focus = (1.0 - dist).clamp(0.0, 1.0);
+            let mut alpha_mult = (1.0 / (1.0 + dist * 0.85)).clamp(0.16, 1.0);
+            let dist_to_edge = (y + row_h * 0.5 - lyr_area.y)
+                .min(lyr_area.bottom() - (y + row_h * 0.5));
+            if dist_to_edge < 18.0 {
+                alpha_mult *= (dist_to_edge / 18.0).clamp(0.0, 1.0);
+            }
+            let font_size = 11.2 + 2.0 * focus;
+            let r = Rect::new(lyr_area.x, y, lyr_area.w, row_h);
             gpu.draw_text(
                 &line.text,
                 r,
-                if is_cur { 13.0 } else { 11.5 },
+                font_size,
                 Color::TEXT_PRIMARY.with_alpha(alpha_mult * a),
-                if is_cur {
+                if dist < 0.45 {
                     FontKind::BodySemiBold
                 } else {
                     FontKind::Body
@@ -433,6 +440,7 @@ pub fn render_music_tab(
                 TextAlign::Center,
             );
         }
+        gpu.pop_clip();
     } else if !snap.lyrics.plain.is_empty() {
         let row_h = 19.0;
         let max_rows = (lyr_area.h / row_h).floor() as usize;
@@ -1284,9 +1292,63 @@ pub fn render_shelf_tab(
         let copy_r = Rect::new(rr.right() - 78.0, rr.center_y() - 11.0, 22.0, 22.0);
         let rev_r = Rect::new(rr.right() - 52.0, rr.center_y() - 11.0, 22.0, 22.0);
         let del_r = Rect::new(rr.right() - 26.0, rr.center_y() - 11.0, 22.0, 22.0);
-        draw_vector_icon(gpu, VectorIcon::Copy, copy_r.inset(4.5), Color::TEXT_MUTED.with_alpha(a));
-        draw_vector_icon(gpu, VectorIcon::ExternalLink, rev_r.inset(4.5), Color::TEXT_MUTED.with_alpha(a));
-        draw_vector_icon(gpu, VectorIcon::Trash, del_r.inset(4.5), Color::DANGER.with_alpha(0.8 * a));
+        let copy_hov = view.hover == Some(ZenithAction::ShelfCopyPath(idx));
+        let rev_hov = view.hover == Some(ZenithAction::ShelfReveal(idx));
+        let del_hov = view.hover == Some(ZenithAction::ShelfRemove(idx));
+        if copy_hov {
+            gpu.fill_circle(
+                copy_r.center_x(),
+                copy_r.center_y(),
+                10.5,
+                Color::rgba(1.0, 1.0, 1.0, 0.14 * a),
+            );
+        }
+        if rev_hov {
+            gpu.fill_circle(
+                rev_r.center_x(),
+                rev_r.center_y(),
+                10.5,
+                Color::rgba(1.0, 1.0, 1.0, 0.14 * a),
+            );
+        }
+        if del_hov {
+            gpu.fill_circle(
+                del_r.center_x(),
+                del_r.center_y(),
+                10.5,
+                Color::rgba(1.0, 0.35, 0.35, 0.24 * a),
+            );
+        }
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Copy,
+            copy_r.inset(4.5),
+            if copy_hov {
+                Color::TEXT_PRIMARY.with_alpha(a)
+            } else {
+                Color::TEXT_MUTED.with_alpha(a)
+            },
+        );
+        draw_vector_icon(
+            gpu,
+            VectorIcon::ExternalLink,
+            rev_r.inset(4.5),
+            if rev_hov {
+                Color::TEXT_PRIMARY.with_alpha(a)
+            } else {
+                Color::TEXT_MUTED.with_alpha(a)
+            },
+        );
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Trash,
+            del_r.inset(4.5),
+            if del_hov {
+                Color::DANGER.with_alpha(a)
+            } else {
+                Color::DANGER.with_alpha(0.8 * a)
+            },
+        );
         view.hit_map.push(copy_r, ZenithAction::ShelfCopyPath(idx));
         view.hit_map.push(rev_r, ZenithAction::ShelfReveal(idx));
         view.hit_map.push(del_r, ZenithAction::ShelfRemove(idx));

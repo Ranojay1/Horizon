@@ -38,7 +38,7 @@ fn run_windows_app() -> Result<(), String> {
         get_discord_voice_state, is_discord_connected, reconnect_discord_rpc,
     };
     use horizon_core::hotkey::{HotkeyEvent, set_launcher_hotkey, start_hotkey_listener};
-    use horizon_core::icons::{get_cached_icon, get_icon_for_path_with_key};
+    use horizon_core::icons::{get_cached_icon, get_launcher_icon_with_key};
     use horizon_core::launcher::{
         SearchEntryKind, get_installed_apps, get_pinned_apps, read_clipboard_text,
         write_clipboard_text,
@@ -111,35 +111,31 @@ fn run_windows_app() -> Result<(), String> {
     // Shared single GPU device for both Zenith & Harbor (cuts D3D11/D2D/DComp RAM in half)
     let gpu_ctx = GpuContext::new()?;
 
-    // Create top Zenith window (start compact; swap chain grows dynamically only when expanded)
+    // Create top Zenith window at full canvas size (zero swap-chain resize flicker on expand/collapse)
     let zw_px = ZENITH_WIN_W as u32;
-    let zh_compact_logical: f32 = 76.0;
-    let zh_px = zh_compact_logical as u32;
+    let zh_px = ZENITH_WIN_H as u32;
     let zx = mx + ((mw as i32 - zw_px as i32) / 2);
     let mut zenith_win =
         OverlayWindow::create("HorizonNativeOverlay", "Horizon Zenith", zx, my, zw_px, zh_px)?;
     zenith_win.enable_drop_files();
     let scale_z = zenith_win.dpi_scale;
     let zw_dpi = (ZENITH_WIN_W * scale_z) as u32;
-    let mut cur_z_logical_h = zh_compact_logical;
-    let zh_dpi = (cur_z_logical_h * scale_z) as u32;
+    let zh_dpi = (ZENITH_WIN_H * scale_z) as u32;
     zenith_win.set_bounds(mx + ((mw as i32 - zw_dpi as i32) / 2), my, zw_dpi, zh_dpi);
     let mut zenith_gpu = GpuSurface::new(&gpu_ctx, zenith_win.hwnd, zw_dpi, zh_dpi, scale_z)?;
 
-    // Create bottom Harbor window (start compact; swap chain grows dynamically only for panels/menus)
-    let hh_compact_logical: f32 = 116.0;
+    // Create bottom Harbor window at full canvas size (zero swap-chain resize flicker on panel open/close)
     let mut harbor_win = OverlayWindow::create(
         "HorizonNativeOverlay",
         "Horizon Harbor",
         mx,
         my,
         HARBOR_WIN_W as u32,
-        hh_compact_logical as u32,
+        HARBOR_WIN_H as u32,
     )?;
     let mut scale_h = harbor_win.dpi_scale;
     let hw_dpi = (HARBOR_WIN_W * scale_h) as u32;
-    let mut cur_h_logical_h = hh_compact_logical;
-    let hh_dpi = (cur_h_logical_h * scale_h) as u32;
+    let hh_dpi = (HARBOR_WIN_H * scale_h) as u32;
     harbor_win.set_bounds(
         mx + ((mw as i32 - hw_dpi as i32) / 2),
         my + mh as i32 - hh_dpi as i32,
@@ -192,7 +188,7 @@ fn run_windows_app() -> Result<(), String> {
     // Minimal Tokio runtime to keep worker thread stacks & heap footprint tiny
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
-        .max_blocking_threads(2)
+        .max_blocking_threads(4)
         .thread_stack_size(512 * 1024)
         .thread_keep_alive(Duration::from_secs(5))
         .enable_all()
@@ -651,6 +647,7 @@ fn run_windows_app() -> Result<(), String> {
     let mut prev_z_expanded = false;
     let mut prev_h_panel_open = false;
     let mut launcher_icons_requested: HashSet<String> = HashSet::new();
+    let mut last_installed_apps_len: usize = 0;
 
     while running {
         pump_messages();
@@ -1824,6 +1821,11 @@ fn run_windows_app() -> Result<(), String> {
                             harbor_view.close_panel();
                             harbor_win.set_activatable(false);
                         }
+                        WindowEvent::MouseWheel(delta) => {
+                            if harbor_view.handle_wheel(delta) {
+                                harbor_gen.fetch_add(1, Ordering::Release);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1873,6 +1875,18 @@ fn run_windows_app() -> Result<(), String> {
             harbor_view.close_panel();
             harbor_win.set_activatable(false);
             h_had_event = true;
+        }
+        // Collapse expanded Zenith card when clicking outside it
+        if lbutton_down
+            && !was_lbutton_down
+            && !z_interactive
+            && zenith_view.expanded
+            && !z_had_event
+        {
+            zenith_view.expanded = false;
+            zenith_view.chat_focused = false;
+            zenith_win.set_activatable(false);
+            z_had_event = true;
         }
         was_lbutton_down = lbutton_down;
 
@@ -1960,25 +1974,51 @@ fn run_windows_app() -> Result<(), String> {
 
         // Lazy-load heavy caches only when the user actually opens the corresponding panel/tab
         // When right-click opens context menu on compact dock, anchor cursor inside resized bounds next frame
-        if harbor_view.panel == HarborPanel::Launcher && !apps_loaded.swap(true, Ordering::AcqRel) {
+        // Preload installed apps + first 8 launcher icons gently after startup (or immediately if Launcher opens)
+        if (harbor_view.panel == HarborPanel::Launcher
+            || app_started_at.elapsed() >= Duration::from_secs(2))
+            && !apps_loaded.swap(true, Ordering::AcqRel)
+        {
             let snap_a = Arc::clone(&shared_snap);
             let h_gen_a = Arc::clone(&harbor_gen);
             rt.spawn(async move {
-                let apps = tokio::task::spawn_blocking(|| get_installed_apps(true))
-                    .await
-                    .unwrap_or_default();
+                let apps = tokio::task::spawn_blocking(|| {
+                    let list = get_installed_apps(true);
+                    for app in list.iter().take(8) {
+                        let _ = get_launcher_icon_with_key(
+                            &app.path,
+                            app.target_exe.as_deref(),
+                            &app.icon_key,
+                        );
+                    }
+                    list
+                })
+                .await
+                .unwrap_or_default();
                 if let Ok(mut g) = snap_a.lock() {
                     g.installed_apps = Arc::new(apps);
                     h_gen_a.fetch_add(1, Ordering::Release);
                 }
             });
         }
+        if harbor_view.panel == HarborPanel::Launcher
+            && snap.installed_apps.len() != last_installed_apps_len
+        {
+            last_installed_apps_len = snap.installed_apps.len();
+            harbor_view.refresh_search(&snap);
+            harbor_gen.fetch_add(1, Ordering::Release);
+        }
         if harbor_view.panel == HarborPanel::Launcher {
-            if launcher_icons_requested.len() > 256 {
+            if launcher_icons_requested.len() > 512 {
                 launcher_icons_requested.clear();
             }
             let mut batch: Vec<(String, Option<String>, String)> = Vec::new();
-            for entry in harbor_view.search_results.iter().take(9) {
+            for entry in harbor_view
+                .search_results
+                .iter()
+                .skip(harbor_view.launcher_scroll)
+                .take(10)
+            {
                 if let SearchEntryKind::App {
                     ref path,
                     ref target_exe,
@@ -1993,20 +2033,24 @@ fn run_windows_app() -> Result<(), String> {
             if !batch.is_empty() {
                 let h_gen_ic = Arc::clone(&harbor_gen);
                 rt.spawn(async move {
+                    let h_gen_prog = Arc::clone(&h_gen_ic);
                     let loaded_any = tokio::task::spawn_blocking(move || {
-                        let mut any = false;
+                        let mut count = 0usize;
                         for (path, target_exe, icon_key) in batch {
-                            if get_icon_for_path_with_key(
+                            if get_launcher_icon_with_key(
                                 &path,
                                 target_exe.as_deref(),
                                 &icon_key,
                             )
                             .is_some()
                             {
-                                any = true;
+                                count += 1;
+                                if count.is_multiple_of(2) {
+                                    h_gen_prog.fetch_add(1, Ordering::Release);
+                                }
                             }
                         }
-                        any
+                        count > 0
                     })
                     .await
                     .unwrap_or(false);
@@ -2054,57 +2098,8 @@ fn run_windows_app() -> Result<(), String> {
             notif_refresh_notify.notify_one();
         }
 
-        // Dynamic swap-chain resizing (saves ~80% VRAM/RAM when bars are compact or hidden)
-        let mut did_resize = false;
-        let desired_z_logical_h = if z_now_hidden && !z_anim {
-            16.0
-        } else if zenith_view.expanded || zenith_view.height.value > 62.0 {
-            ZENITH_WIN_H
-        } else {
-            76.0
-        };
-        if (desired_z_logical_h - cur_z_logical_h).abs() > 1.0 {
-            let (nmx, nmy, nmw, _) = primary_monitor_rect();
-            let zs = zenith_win.dpi_scale;
-            let zw = (ZENITH_WIN_W * zs) as u32;
-            let zh = (desired_z_logical_h * zs) as u32;
-            zenith_win.set_bounds(nmx + ((nmw as i32 - zw as i32) / 2), nmy, zw, zh);
-            let _ = zenith_gpu.resize(zw, zh, zs);
-            cur_z_logical_h = desired_z_logical_h;
-            did_resize = true;
-        }
-
-        let desired_h_logical_h = if h_now_hidden && !h_anim {
-            12.0
-        } else if harbor_view.panel != HarborPanel::None
-            || harbor_view.context_menu.is_some()
-            || harbor_view.panel_progress.value > 0.01
-        {
-            HARBOR_WIN_H
-        } else {
-            116.0
-        };
-        if (desired_h_logical_h - cur_h_logical_h).abs() > 1.0 {
-            let (nmx, nmy, nmw, nmh) = primary_monitor_rect();
-            let hs = harbor_win.dpi_scale;
-            let hw = (HARBOR_WIN_W * hs) as u32;
-            let hh = (desired_h_logical_h * hs) as u32;
-            harbor_win.set_bounds(
-                nmx + ((nmw as i32 - hw as i32) / 2),
-                nmy + nmh as i32 - hh as i32,
-                hw,
-                hh,
-            );
-            let _ = harbor_gpu.resize(hw, hh, hs);
-            cur_h_logical_h = desired_h_logical_h;
-            did_resize = true;
-        }
-        if did_resize {
-            last_frame = Instant::now();
-        }
-
         let mut presented = false;
-        if zenith_dirty && snap.config.show_zenith && cur_z_logical_h > 20.0 {
+        if zenith_dirty && snap.config.show_zenith {
             zenith_gpu.begin_draw();
             zenith_view.render(&mut zenith_gpu, &snap);
             let _ = zenith_gpu.end_draw();
@@ -2114,7 +2109,7 @@ fn run_windows_app() -> Result<(), String> {
             last_minute_shown = cur_min;
         }
 
-        if harbor_dirty && snap.config.show_harbor && cur_h_logical_h > 20.0 {
+        if harbor_dirty && snap.config.show_harbor {
             harbor_gpu.begin_draw();
             harbor_view.render(&mut harbor_gpu, &snap, h_cursor);
             let _ = harbor_gpu.end_draw();

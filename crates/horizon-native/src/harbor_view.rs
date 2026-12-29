@@ -17,6 +17,7 @@ pub const HARBOR_WIN_H: f32 = 520.0;
 
 pub const LAUNCHER_ROW_H: f32 = 38.0;
 pub const LAUNCHER_ROW_GAP: f32 = 2.0;
+pub const LAUNCHER_VISIBLE_ROWS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarborPanel {
@@ -125,6 +126,7 @@ pub struct HarborView {
     render_panel: HarborPanel,
     pub query: String,
     pub selected_idx: usize,
+    pub launcher_scroll: usize,
     pub search_results: Vec<SearchEntry>,
     pub hover_action: Option<HarborAction>,
     pub panel_progress: Spring,
@@ -137,7 +139,7 @@ pub struct HarborView {
     pub dragging_pid: Option<u32>,
     pub last_master_slider: Option<Rect>,
     pub last_session_sliders: Vec<(u32, Rect)>,
-    pub last_launcher_rows: Vec<Rect>,
+    pub last_launcher_rows: Vec<(usize, Rect)>,
     slot_anims: HashMap<String, SlotAnim>,
     last_slot_hits: Vec<SlotHit>,
     unpinned_order: Vec<String>,
@@ -176,6 +178,7 @@ impl HarborView {
             render_panel: HarborPanel::None,
             query: String::new(),
             selected_idx: 0,
+            launcher_scroll: 0,
             search_results: Vec::new(),
             hover_action: None,
             panel_progress: Spring::new(0.0, cfg),
@@ -281,6 +284,7 @@ impl HarborView {
             self.render_panel = HarborPanel::Launcher;
             self.query.clear();
             self.selected_idx = 0;
+            self.launcher_scroll = 0;
             self.selection_y.snap(0.0);
             self.refresh_search(snap);
             if instant {
@@ -367,11 +371,13 @@ impl HarborView {
             &snap.windows,
             &snap.installed_apps,
             &snap.config.frecency,
-            8,
+            250,
         );
         if self.selected_idx >= self.search_results.len() {
             self.selected_idx = 0;
         }
+        let max_scroll = self.search_results.len().saturating_sub(LAUNCHER_VISIBLE_ROWS);
+        self.launcher_scroll = self.launcher_scroll.min(max_scroll);
     }
 
     pub fn handle_char(&mut self, ch: char, snap: &AppSnapshot) {
@@ -397,10 +403,12 @@ impl HarborView {
         if ch == '\x08' {
             self.query.pop();
             self.selected_idx = 0;
+            self.launcher_scroll = 0;
             self.refresh_search(snap);
         } else if !ch.is_control() && self.query.len() < 120 {
             self.query.push(ch);
             self.selected_idx = 0;
+            self.launcher_scroll = 0;
             self.refresh_search(snap);
         }
     }
@@ -412,6 +420,34 @@ impl HarborView {
         }
         let cur = self.selected_idx as isize;
         self.selected_idx = (cur + delta).rem_euclid(len as isize) as usize;
+        if self.selected_idx < self.launcher_scroll {
+            self.launcher_scroll = self.selected_idx;
+        } else if self.selected_idx >= self.launcher_scroll + LAUNCHER_VISIBLE_ROWS {
+            self.launcher_scroll = self.selected_idx + 1 - LAUNCHER_VISIBLE_ROWS;
+        }
+    }
+
+    pub fn handle_wheel(&mut self, delta: f32) -> bool {
+        if self.panel != HarborPanel::Launcher {
+            return false;
+        }
+        let len = self.search_results.len();
+        if len <= LAUNCHER_VISIBLE_ROWS {
+            return false;
+        }
+        let max_scroll = len - LAUNCHER_VISIBLE_ROWS;
+        let step = if delta > 0.0 { -2isize } else { 2isize };
+        let next = (self.launcher_scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+        if next != self.launcher_scroll {
+            self.launcher_scroll = next;
+            if self.selected_idx < self.launcher_scroll {
+                self.selected_idx = self.launcher_scroll;
+            } else if self.selected_idx >= self.launcher_scroll + LAUNCHER_VISIBLE_ROWS {
+                self.selected_idx = self.launcher_scroll + LAUNCHER_VISIBLE_ROWS - 1;
+            }
+            return true;
+        }
+        false
     }
 
     pub fn tick(&mut self, dt: f32, snap: &AppSnapshot, cursor: Option<Point>) {
@@ -485,9 +521,10 @@ impl HarborView {
             .set_config(SpringConfig::from_preset(&snap.config.spring_preset));
         self.dock_w_anim.step(dt);
 
-        // Gliding Launcher selection highlight
+        // Gliding Launcher selection highlight (relative to current scroll offset)
+        let vis_sel = self.selected_idx.saturating_sub(self.launcher_scroll);
         self.selection_y
-            .set_target(self.selected_idx as f32 * (LAUNCHER_ROW_H + LAUNCHER_ROW_GAP));
+            .set_target(vis_sel as f32 * (LAUNCHER_ROW_H + LAUNCHER_ROW_GAP));
         self.selection_y.step(dt);
 
         // Step per-icon magnetic springs
@@ -552,7 +589,7 @@ impl HarborView {
             return Some((Some(pid), (frac * 100.0).round() as u32));
         }
         if self.panel == HarborPanel::Launcher {
-            for (idx, r) in self.last_launcher_rows.iter().enumerate() {
+            for &(idx, r) in &self.last_launcher_rows {
                 if r.contains(p) {
                     self.selected_idx = idx;
                     break;
@@ -923,16 +960,45 @@ impl HarborView {
             if bg.a > 0.0 {
                 gpu.fill_rounded_rect(draw_r, item_r, bg);
             }
-            draw_vector_icon(
-                gpu,
-                *icon,
-                draw_r.inset(11.0),
-                if *active || hovered {
+            if *key == "util:audio" {
+                let icon_col = if snap.audio.muted {
+                    Color::DANGER
+                } else if *active || hovered {
                     Color::TEXT_PRIMARY
                 } else {
                     Color::TEXT_SECONDARY
-                },
-            );
+                };
+                draw_vector_icon(
+                    gpu,
+                    *icon,
+                    Rect::new(draw_r.center_x() - 9.0, draw_r.y + 6.0, 18.0, 18.0),
+                    icon_col,
+                );
+                let vol_lbl = if snap.audio.muted {
+                    "MUTE".to_string()
+                } else {
+                    format!("{}%", snap.audio.volume)
+                };
+                gpu.draw_text(
+                    &vol_lbl,
+                    Rect::new(draw_r.x, draw_r.bottom() - 15.0, draw_r.w, 13.0),
+                    9.0,
+                    icon_col,
+                    FontKind::Mono,
+                    TextAlign::Center,
+                );
+            } else {
+                draw_vector_icon(
+                    gpu,
+                    *icon,
+                    draw_r.inset(11.0),
+                    if *active || hovered {
+                        Color::TEXT_PRIMARY
+                    } else {
+                        Color::TEXT_SECONDARY
+                    },
+                );
+            }
             if hovered {
                 self.tooltip_target_text =
                     Some(((*label).to_string(), rect.center_x(), dock_rect.y - 10.0));
@@ -1102,20 +1168,9 @@ impl HarborView {
             (dock_rect.right() - chip_left - 6.0).max(40.0),
             dock_h - 16.0,
         );
-        let vol_r = Rect::new(chip_r.x, chip_r.y, chip_r.w, (chip_r.h * 0.5).floor());
-        let bat_r = Rect::new(chip_r.x, vol_r.bottom(), chip_r.w, chip_r.bottom() - vol_r.bottom());
-
-        let vol_hov = cursor.map(|c| vol_r.contains(c)).unwrap_or(false);
-        let bat_hov = cursor.map(|c| bat_r.contains(c)).unwrap_or(false);
-        if vol_hov {
-            gpu.fill_rounded_rect(vol_r, 7.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
-            self.tooltip_target_text = Some((
-                format!("Volumen {}%", snap.audio.volume),
-                vol_r.center_x(),
-                dock_rect.y - 10.0,
-            ));
-        } else if bat_hov {
-            gpu.fill_rounded_rect(bat_r, 7.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+        let bat_hov = cursor.map(|c| chip_r.contains(c)).unwrap_or(false);
+        if bat_hov {
+            gpu.fill_rounded_rect(chip_r, 9.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
             let tip = if snap.power.has_battery {
                 format!(
                     "Batería {}%{}",
@@ -1125,21 +1180,9 @@ impl HarborView {
             } else {
                 "Energía AC".to_string()
             };
-            self.tooltip_target_text = Some((tip, bat_r.center_x(), dock_rect.y - 10.0));
+            self.tooltip_target_text = Some((tip, chip_r.center_x(), dock_rect.y - 10.0));
         }
 
-        gpu.draw_text(
-            &format!("{}%", snap.audio.volume),
-            vol_r,
-            10.5,
-            if snap.audio.muted {
-                Color::DANGER
-            } else {
-                Color::TEXT_PRIMARY
-            },
-            FontKind::Mono,
-            TextAlign::Center,
-        );
         if snap.power.has_battery {
             draw_vector_icon(
                 gpu,
@@ -1147,29 +1190,28 @@ impl HarborView {
                     percent: snap.power.percent,
                     charging: snap.power.charging,
                 },
-                Rect::new(bat_r.center_x() - 18.0, bat_r.center_y() - 7.0, 14.0, 14.0),
-                Color::TEXT_MUTED,
+                Rect::new(chip_r.center_x() - 18.0, chip_r.center_y() - 7.0, 14.0, 14.0),
+                Color::TEXT_SECONDARY,
             );
             gpu.draw_text(
                 &format!("{}%", snap.power.percent),
-                Rect::new(bat_r.center_x() - 2.0, bat_r.y, 28.0, bat_r.h),
-                9.5,
-                Color::TEXT_MUTED,
+                Rect::new(chip_r.center_x() - 2.0, chip_r.y, 30.0, chip_r.h),
+                10.5,
+                Color::TEXT_PRIMARY,
                 FontKind::Mono,
                 TextAlign::Left,
             );
         } else {
             gpu.draw_text(
                 "AC",
-                bat_r,
-                9.5,
-                Color::TEXT_MUTED,
+                chip_r,
+                10.5,
+                Color::TEXT_SECONDARY,
                 FontKind::Mono,
                 TextAlign::Center,
             );
         }
-        self.hit_map.push(vol_r, HarborAction::ToggleAudio);
-        self.hit_map.push(bat_r, HarborAction::OpenPowerSettings);
+        self.hit_map.push(chip_r, HarborAction::OpenPowerSettings);
 
         // Chained sliding tooltip pill (respects show_hover_labels setting)
         let ta = self.tooltip_alpha.value.clamp(0.0, 1.0);

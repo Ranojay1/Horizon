@@ -860,13 +860,25 @@ pub fn open_file_location(path: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::path::Path;
         const DETACHED: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
-        let trimmed = path.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("shell:") {
+        let raw = path.trim().trim_matches('"').trim();
+        if raw.is_empty() || raw.to_ascii_lowercase().starts_with("shell:") {
+            return;
+        }
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let clean = stripped.replace('/', "\\");
+        let p = Path::new(&clean);
+        if p.exists() {
             let _ = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", trimmed))
+                .raw_arg(format!("/select,\"{}\"", clean))
                 .creation_flags(DETACHED)
                 .spawn();
+        } else if let Some(parent) = p.parent()
+            && parent.exists()
+            && let Some(parent_str) = parent.to_str()
+        {
+            let _ = win_impl::launch_target(parent_str, false);
         }
     }
     #[cfg(not(windows))]

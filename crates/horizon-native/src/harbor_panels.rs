@@ -7,7 +7,9 @@ use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
 use horizon_ui::geom::Rect;
 use horizon_ui::icons_vec::{VectorIcon, draw_vector_icon};
 
-use crate::harbor_view::{HarborAction, HarborView, LAUNCHER_ROW_GAP, LAUNCHER_ROW_H};
+use crate::harbor_view::{
+    HarborAction, HarborView, LAUNCHER_ROW_GAP, LAUNCHER_ROW_H, LAUNCHER_VISIBLE_ROWS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -143,25 +145,33 @@ pub fn render_launcher(
             TextAlign::Left,
         );
     } else {
+        let has_scrollbar = view.search_results.len() > LAUNCHER_VISIBLE_ROWS;
+        let row_w = panel.w - pad * 2.0 - if has_scrollbar { 8.0 } else { 0.0 };
         if !view.search_results.is_empty() {
             let sel_rect = Rect::new(
                 panel.x + pad,
                 list_top + view.selection_y.value,
-                panel.w - pad * 2.0,
+                row_w,
                 LAUNCHER_ROW_H,
             );
-            if sel_rect.bottom() <= panel.bottom() - 26.0 {
+            if sel_rect.y >= list_top - 2.0 && sel_rect.bottom() <= panel.bottom() - 26.0 {
                 gpu.fill_rounded_rect(sel_rect, row_r, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
             }
         }
 
         let mut ry = list_top;
-        for (i, entry) in view.search_results.iter().enumerate() {
+        for (i, entry) in view
+            .search_results
+            .iter()
+            .enumerate()
+            .skip(view.launcher_scroll)
+            .take(LAUNCHER_VISIBLE_ROWS)
+        {
             if ry + LAUNCHER_ROW_H > panel.bottom() - 26.0 {
                 break;
             }
-            let row = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0, LAUNCHER_ROW_H);
-            view.last_launcher_rows.push(row);
+            let row = Rect::new(panel.x + pad, ry, row_w, LAUNCHER_ROW_H);
+            view.last_launcher_rows.push((i, row));
 
             let icon_r = Rect::new(row.x + 10.0, row.center_y() - 11.0, 22.0, 22.0);
             let is_app = matches!(entry.kind, SearchEntryKind::App { .. });
@@ -262,6 +272,23 @@ pub fn render_launcher(
                 view.hit_map.push(shield_r, HarborAction::LauncherAdmin(i));
             }
             ry += LAUNCHER_ROW_H + LAUNCHER_ROW_GAP;
+        }
+
+        if has_scrollbar {
+            let total = view.search_results.len() as f32;
+            let visible = LAUNCHER_VISIBLE_ROWS as f32;
+            let track_h = (panel.bottom() - 30.0 - list_top).max(40.0);
+            let track_r = Rect::new(panel.right() - 8.0, list_top + 2.0, 3.0, track_h - 4.0);
+            gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+            let thumb_h = (track_r.h * (visible / total)).clamp(20.0, track_r.h);
+            let max_scroll = (total - visible).max(1.0);
+            let frac = (view.launcher_scroll as f32 / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
+            gpu.fill_rounded_rect(
+                Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
+                1.5,
+                Color::rgba(1.0, 1.0, 1.0, 0.34 * prog),
+            );
         }
     }
 

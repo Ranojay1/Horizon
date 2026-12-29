@@ -9,7 +9,7 @@ pub struct BgraBitmap {
     pub pixels: Vec<u8>,
 }
 
-const MAX_ICON_CACHE_ENTRIES: usize = 128;
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<BgraBitmap>>>>> = OnceLock::new();
 
@@ -488,6 +488,54 @@ pub fn get_icon_for_path_with_key(
                     .or_else(|| win_impl::extract_shgetfileinfo_icon(fb))
             })
         });
+    #[cfg(not(windows))]
+    let loaded: Option<Arc<BgraBitmap>> = {
+        let _ = (path, fallback_path);
+        None
+    };
+
+    cache_insert_bounded(key, loaded.clone());
+    loaded
+}
+
+/// Fast launcher icon extraction: tries non-STA `SHGetFileInfoW` first for regular file paths
+/// so icons appear immediately instead of queueing behind `IShellItemImageFactory` on a single STA thread.
+pub fn get_launcher_icon_with_key(
+    path: &str,
+    fallback_path: Option<&str>,
+    cache_key: &str,
+) -> Option<Arc<BgraBitmap>> {
+    let key = cache_key.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(cached) = cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+
+    #[cfg(windows)]
+    let loaded = {
+        let is_shell = path.trim().to_ascii_lowercase().starts_with("shell:");
+        if is_shell {
+            win_impl::extract_shell_item_icon(path)
+                .or_else(|| {
+                    fallback_path.and_then(|fb| {
+                        win_impl::extract_shgetfileinfo_icon(fb)
+                            .or_else(|| win_impl::extract_shell_item_icon(fb))
+                    })
+                })
+        } else {
+            win_impl::extract_shgetfileinfo_icon(path)
+                .or_else(|| fallback_path.and_then(win_impl::extract_shgetfileinfo_icon))
+                .or_else(|| win_impl::extract_shell_item_icon(path))
+                .or_else(|| fallback_path.and_then(win_impl::extract_shell_item_icon))
+        }
+    };
     #[cfg(not(windows))]
     let loaded: Option<Arc<BgraBitmap>> = {
         let _ = (path, fallback_path);

@@ -60,7 +60,10 @@ pub fn classify_device_kind(name: &str) -> String {
     {
         return "keyboard".to_string();
     }
-    if lower.contains("controller")
+    if lower.contains("wireless controller")
+        || lower.contains("game controller")
+        || lower.contains("pro controller")
+        || lower.contains("joy-con")
         || lower.contains("xbox")
         || lower.contains("dualsense")
         || lower.contains("dualshock")
@@ -83,12 +86,30 @@ pub fn classify_device_kind(name: &str) -> String {
     "generic".to_string()
 }
 
+#[cfg(any(windows, test))]
+fn is_bluetooth_instance_id(id: &str) -> bool {
+    let upper = id.trim().to_ascii_uppercase();
+    upper.starts_with("BTHENUM\\")
+        || upper.starts_with("BTHLE\\")
+        || upper.starts_with("BTHLEDEVICE\\")
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_peripheral_container(cid: &[u8; 16]) -> bool {
+    const ZERO_GUID: [u8; 16] = [0u8; 16];
+    const PC_BASE_CONTAINER: [u8; 16] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    *cid != ZERO_GUID && *cid != PC_BASE_CONTAINER
+}
+
 #[cfg(windows)]
 fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
     use std::collections::HashSet;
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW,
+        SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
+        SetupDiGetDevicePropertyW,
     };
     use windows::Win32::Devices::Properties::{
         DEVPKEY_Device_FriendlyName, DEVPROPKEY, DEVPROPTYPE,
@@ -173,6 +194,27 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
                 }
                 idx += 1;
 
+                let mut inst_buf = [0u16; 512];
+                let mut inst_req = 0u32;
+                let has_inst = SetupDiGetDeviceInstanceIdW(
+                    hdevinfo,
+                    &dev_info,
+                    Some(&mut inst_buf),
+                    Some(&mut inst_req),
+                )
+                .is_ok();
+                if !has_inst {
+                    continue;
+                }
+                let inst_len = inst_buf
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(inst_buf.len());
+                let inst_id = String::from_utf16_lossy(&inst_buf[..inst_len]);
+                if !is_bluetooth_instance_id(&inst_id) {
+                    continue;
+                }
+
                 let mut cid_buf = [0u8; 16];
                 let mut cid_type = DEVPROPTYPE(0);
                 let has_cid = SetupDiGetDevicePropertyW(
@@ -184,7 +226,8 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
                     None,
                     0,
                 )
-                .is_ok();
+                .is_ok()
+                    && is_valid_peripheral_container(&cid_buf);
 
                 let mut conn_buf = [0u8; 4];
                 let mut conn_type = DEVPROPTYPE(0);
@@ -217,6 +260,7 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
                     0,
                 )
                 .is_ok()
+                    && req_size >= 1
                     && batt_buf[0] <= 100;
 
                 if has_bt_battery && has_cid {
@@ -324,5 +368,30 @@ mod tests {
         assert_eq!(classify_device_kind("Xbox Wireless Controller"), "gamepad");
         assert_eq!(classify_device_kind("JBL Flip 6"), "speaker");
         assert_eq!(classify_device_kind("Unknown Gadget"), "generic");
+        assert_eq!(
+            classify_device_kind("High Definition Audio Controller"),
+            "generic"
+        );
+        assert_eq!(
+            classify_device_kind("Intel(R) USB 3.10 eXtensible Host Controller"),
+            "generic"
+        );
+    }
+
+    #[test]
+    fn filters_bluetooth_instance_ids_and_containers() {
+        assert!(is_bluetooth_instance_id("BTHENUM\\Dev_AABBCCDDEEFF\\7&1234"));
+        assert!(is_bluetooth_instance_id("BTHLE\\Dev_112233445566\\7&abcd"));
+        assert!(is_bluetooth_instance_id("BTHLEDEVICE\\{0000180f-0000-1000-8000-00805f9b34fb}\\8&1"));
+        assert!(!is_bluetooth_instance_id("PCI\\VEN_8086&DEV_1234\\3&11583659"));
+        assert!(!is_bluetooth_instance_id("USB\\VID_046D&PID_C53F\\6&1234"));
+
+        assert!(!is_valid_peripheral_container(&[0u8; 16]));
+        assert!(!is_valid_peripheral_container(&[
+            0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]));
+        assert!(is_valid_peripheral_container(&[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        ]));
     }
 }

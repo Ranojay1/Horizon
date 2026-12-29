@@ -104,6 +104,11 @@ pub struct ZenithView {
     pub ram_anim: Spring,
     pub hover_breath: Spring,
     pub press_scale: Spring,
+    pub lyric_scroll_idx: Spring,
+    pub pill_lyric_slide_y: Spring,
+    pub pill_lyric_alpha: Spring,
+    last_lyric_idx: Option<usize>,
+    last_lyric_track_key: String,
     pub hit_map: HitMap<ZenithAction>,
     pub eq_phase: f32,
     pub last_pill_rect: Rect,
@@ -138,6 +143,11 @@ impl ZenithView {
             ram_anim: Spring::new(0.0, SpringConfig::apple_quiet()),
             hover_breath: Spring::new(0.0, SpringConfig::snappy()),
             press_scale: Spring::new(1.0, SpringConfig::press()),
+            lyric_scroll_idx: Spring::new(0.0, SpringConfig::suave()),
+            pill_lyric_slide_y: Spring::new(0.0, SpringConfig::snappy()),
+            pill_lyric_alpha: Spring::new(1.0, SpringConfig::snappy()),
+            last_lyric_idx: None,
+            last_lyric_track_key: String::new(),
             hit_map: HitMap::new(),
             eq_phase: 0.0,
             last_pill_rect: Rect::new((ZENITH_WIN_W - 240.0) * 0.5, 8.0, 240.0, 36.0),
@@ -243,6 +253,9 @@ impl ZenithView {
             || !self.ram_anim.is_settled_eps(0.05)
             || !self.hover_breath.is_settled_eps(0.05)
             || !self.press_scale.is_settled_eps(0.002)
+            || !self.lyric_scroll_idx.is_settled_eps(0.01)
+            || !self.pill_lyric_slide_y.is_settled_eps(0.08)
+            || !self.pill_lyric_alpha.is_settled_eps(0.005)
             || (snap.media.is_playing && !self.is_fully_hidden())
             || snap.timer.is_active()
             || snap.timer.status == TimerStatus::Finished
@@ -402,6 +415,37 @@ impl ZenithView {
         if snap.media.is_playing {
             self.eq_phase += dt * 6.2;
         }
+
+        let track_key = format!("{}::{}", snap.media.artist, snap.media.title);
+        if track_key != self.last_lyric_track_key {
+            self.last_lyric_track_key = track_key;
+            self.last_lyric_idx = None;
+            self.lyric_scroll_idx.snap(0.0);
+            self.pill_lyric_slide_y.snap(0.0);
+            self.pill_lyric_alpha.snap(1.0);
+        }
+        if !snap.lyrics.lines.is_empty() {
+            let cur_idx = active_lyric_index(&snap.lyrics.lines, snap.media.position_secs);
+            if cur_idx != self.last_lyric_idx {
+                if let Some(ci) = cur_idx {
+                    if self.last_lyric_idx.is_none() {
+                        self.lyric_scroll_idx.snap(ci as f32);
+                    } else {
+                        self.lyric_scroll_idx.set_target(ci as f32);
+                    }
+                    self.pill_lyric_slide_y.value = 10.0;
+                    self.pill_lyric_slide_y.velocity = 0.0;
+                    self.pill_lyric_slide_y.set_target(0.0);
+                    self.pill_lyric_alpha.value = 0.0;
+                    self.pill_lyric_alpha.velocity = 0.0;
+                    self.pill_lyric_alpha.set_target(1.0);
+                }
+                self.last_lyric_idx = cur_idx;
+            }
+        }
+        self.lyric_scroll_idx.step(dt);
+        self.pill_lyric_slide_y.step(dt);
+        self.pill_lyric_alpha.step(dt);
     }
 
     pub fn handle_move(&mut self, p: Point, snap: &AppSnapshot) -> Option<f64> {
@@ -755,21 +799,32 @@ impl ZenithView {
                     pill.x + 36.0
                 };
 
-                let pill_text = if snap.config.hud_lyrics
+                let (pill_text, is_synced_lyric) = if snap.config.hud_lyrics
                     && snap.media.is_playing
                     && let Some(idx) = active_lyric_index(&snap.lyrics.lines, snap.media.position_secs)
                     && let Some(line) = snap.lyrics.lines.get(idx)
                 {
-                    line.text.clone()
+                    (line.text.clone(), true)
                 } else {
-                    snap.media.title.clone()
+                    (snap.media.title.clone(), false)
+                };
+
+                let text_y = if is_synced_lyric {
+                    pill.y + self.pill_lyric_slide_y.value
+                } else {
+                    pill.y
+                };
+                let text_alpha = if is_synced_lyric {
+                    compact_a * self.pill_lyric_alpha.value.clamp(0.0, 1.0)
+                } else {
+                    compact_a
                 };
 
                 gpu.draw_text(
                     &pill_text,
-                    Rect::new(text_start_x, pill.y, pill.right() - 94.0 - text_start_x, pill.h),
+                    Rect::new(text_start_x, text_y, pill.right() - 94.0 - text_start_x, pill.h),
                     12.0,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    Color::TEXT_PRIMARY.with_alpha(text_alpha),
                     FontKind::BodyMedium,
                     TextAlign::Left,
                 );

@@ -254,17 +254,7 @@ pub fn open_shelf_item(path: &str) -> Result<(), String> {
 }
 
 pub fn reveal_in_explorer(path: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path))
-            .creation_flags(DETACHED)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = path;
+    crate::windows_mgr::open_file_location(path);
 }
 
 /// Opens a native Windows file picker (`IFileOpenDialog`) and returns selected file paths.
