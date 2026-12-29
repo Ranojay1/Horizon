@@ -11,6 +11,8 @@ name = "horizon"
 path = "src/main.rs"
 
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
 horizon-core = { path = "../horizon-core" }
 horizon-ui = { path = "../horizon-ui" }
 chrono.workspace = true
