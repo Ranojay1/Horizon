@@ -148,6 +148,8 @@ pub struct HarborView {
     pub audio_trigger_x: f32,
     pub context_menu: Option<ContextMenuState>,
     pub settings_tab: SettingsTab,
+    pub settings_scroll: f32,
+    pub settings_max_scroll: f32,
     pub active_settings_field: Option<SettingsField>,
     pub weather_city_input: String,
     pub calendar_url_input: String,
@@ -201,6 +203,8 @@ impl HarborView {
             audio_trigger_x: HARBOR_WIN_W * 0.5,
             context_menu: None,
             settings_tab: SettingsTab::General,
+            settings_scroll: 0.0,
+            settings_max_scroll: 0.0,
             active_settings_field: None,
             weather_city_input: String::new(),
             calendar_url_input: String::new(),
@@ -322,6 +326,7 @@ impl HarborView {
         self.panel = HarborPanel::Settings;
         self.render_panel = HarborPanel::Settings;
         self.context_menu = None;
+        self.settings_scroll = 0.0;
         self.weather_city_input = snap.config.weather_city.clone();
         self.discord_client_id_input = snap.config.discord_client_id.clone();
         self.active_settings_field = None;
@@ -431,6 +436,14 @@ impl HarborView {
     }
 
     pub fn handle_wheel(&mut self, delta: f32) -> bool {
+        if self.panel == HarborPanel::Settings && self.settings_max_scroll > 0.0 {
+            let next = (self.settings_scroll - delta * 36.0).clamp(0.0, self.settings_max_scroll);
+            if (next - self.settings_scroll).abs() > 0.5 {
+                self.settings_scroll = next;
+                return true;
+            }
+            return false;
+        }
         if self.panel != HarborPanel::Launcher {
             return false;
         }
@@ -828,13 +841,13 @@ impl HarborView {
             _ => (42.0, 56.0),
         };
         let show_phone = snap.config.show_phone_link && snap.phone_state.available;
-        let util_count = if show_phone { 4 } else { 3 };
+        let util_count = if show_phone { 2 } else { 1 };
         let gap = 6.0;
         let pad_x = 8.0;
         let dock_r = 19.0;
         let item_r = nested_radius(dock_r, (dock_h - base_item) * 0.5);
         let sep_w = if slot_count > 0 { 16.0 } else { 0.0 };
-        let status_w = if snap.config.show_dnd_control { 92.0 } else { 72.0 };
+        let status_w = 96.0 + if snap.config.show_dnd_control { 26.0 } else { 0.0 };
 
         let left_area_w = util_count as f32 * base_item + (util_count - 1) as f32 * gap;
         let max_dock_w = win_w - 24.0;
@@ -875,9 +888,9 @@ impl HarborView {
             base_item,
             gap,
         );
-        if left_rects.len() >= 2 {
-            self.audio_trigger_x = left_rects[1].center_x();
-        }
+        let status_x = dock_rect.right() - status_w;
+        let vol_btn_r = Rect::new(status_x + 6.0, dock_rect.center_y() - 15.0, 30.0, 30.0);
+        self.audio_trigger_x = vol_btn_r.center_x();
 
         // Render morphed panel above dock (keeps render_panel visible while closing spring settles)
         let prog = self.panel_progress.value.clamp(0.0, 1.0);
@@ -899,22 +912,13 @@ impl HarborView {
         gpu.draw_glass_panel(dock_rect, dock_r, snap.config.glass_opacity, accent, 0.0);
         self.hit_map.push(dock_rect, HarborAction::DockBg);
 
-        let mut utils = vec![
-            (
-                "util:launcher",
-                VectorIcon::LauncherGrid,
-                "Launcher",
-                HarborAction::ToggleLauncher,
-                self.panel == HarborPanel::Launcher,
-            ),
-            (
-                "util:audio",
-                Self::volume_icon(snap.audio.muted, snap.audio.volume),
-                "Audio",
-                HarborAction::ToggleAudio,
-                self.panel == HarborPanel::Audio,
-            ),
-        ];
+        let mut utils = vec![(
+            "util:launcher",
+            VectorIcon::LauncherGrid,
+            "Launcher",
+            HarborAction::ToggleLauncher,
+            self.panel == HarborPanel::Launcher,
+        )];
         if show_phone {
             utils.push((
                 "util:phone",
@@ -924,13 +928,6 @@ impl HarborView {
                 self.panel == HarborPanel::PhoneLink,
             ));
         }
-        utils.push((
-            "util:settings",
-            VectorIcon::Settings,
-            "Ajustes",
-            HarborAction::ToggleSettings,
-            self.panel == HarborPanel::Settings,
-        ));
 
         for (i, rect) in left_rects.iter().enumerate() {
             let (key, icon, label, action, active) = &utils[i];
@@ -1101,10 +1098,41 @@ impl HarborView {
                 .retain(|k, _| k.starts_with("util:") || active_keys.contains(k.as_str()));
         }
 
-        // Minimalist right-side status readout (optional DND + volume + battery)
-        let status_x = dock_rect.right() - status_w;
+        // Minimalist right-side status controls (Volume + optional DND + Battery/AC)
         gpu.draw_hairline_v(status_x, dock_rect.y + 14.0, dock_rect.bottom() - 14.0);
-        let mut chip_left = status_x + 4.0;
+        let vol_active = self.panel == HarborPanel::Audio;
+        let vol_hov = cursor.map(|c| vol_btn_r.contains(c)).unwrap_or(false);
+        if vol_active || vol_hov {
+            gpu.fill_rounded_rect(
+                vol_btn_r,
+                8.0,
+                Color::rgba(1.0, 1.0, 1.0, if vol_active { 0.14 } else { 0.08 }),
+            );
+        }
+        let vol_col = if snap.audio.muted {
+            Color::DANGER
+        } else if vol_active || vol_hov {
+            Color::TEXT_PRIMARY
+        } else {
+            Color::TEXT_SECONDARY
+        };
+        draw_vector_icon(
+            gpu,
+            Self::volume_icon(snap.audio.muted, snap.audio.volume),
+            vol_btn_r.inset(6.0),
+            vol_col,
+        );
+        if vol_hov {
+            let tip = if snap.audio.muted {
+                "Audio (Silenciado)".to_string()
+            } else {
+                format!("Volumen {}%", snap.audio.volume)
+            };
+            self.tooltip_target_text = Some((tip, vol_btn_r.center_x(), dock_rect.y - 10.0));
+        }
+        self.hit_map.push(vol_btn_r, HarborAction::ToggleAudio);
+
+        let mut chip_left = vol_btn_r.right() + 4.0;
         if snap.config.show_dnd_control {
             let dnd_r = Rect::new(chip_left, dock_rect.y + 14.0, 22.0, dock_h - 28.0);
             let dnd_hov = cursor.map(|c| dnd_r.contains(c)).unwrap_or(false);

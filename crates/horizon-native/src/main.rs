@@ -1439,6 +1439,8 @@ fn run_windows_app() -> Result<(), String> {
                                         match sact {
                                             SettingsAction::SelectTab(t) => {
                                                 harbor_view.settings_tab = t;
+                                                harbor_view.settings_scroll = 0.0;
+                                                harbor_view.active_settings_field = None;
                                             }
                                             SettingsAction::ToggleAutostart => {
                                                 let next = !snap.autostart_enabled;

@@ -14,9 +14,8 @@ use crate::harbor_view::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
-    Glass,
-    Apps,
-    Voice,
+    Harbor,
+    Zenith,
 }
 
 #[derive(Debug, Clone)]
@@ -689,8 +688,8 @@ pub fn render_settings(
 ) {
     let (win_w, _) = gpu.logical_size();
     let sc = 0.94 + 0.06 * prog;
-    let w = 480.0 * sc;
-    let h = 408.0 * sc;
+    let w = 496.0 * sc;
+    let h = 420.0 * sc;
     let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, win_w - w - 12.0);
     let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
@@ -707,15 +706,14 @@ pub fn render_settings(
     draw_vector_icon(gpu, VectorIcon::Close, close_r.inset(5.0), Color::TEXT_MUTED.with_alpha(prog));
     view.hit_map.push(close_r, HarborAction::ClosePanel);
 
-    // 4-tab segmented rail
+    // 3-tab segmented rail: General | Harbor | Zenith
     let rail_y = panel.y + 42.0;
     let tabs = [
         (SettingsTab::General, "General"),
-        (SettingsTab::Glass, "Cristal"),
-        (SettingsTab::Apps, "Apps"),
-        (SettingsTab::Voice, "Voz"),
+        (SettingsTab::Harbor, "Harbor"),
+        (SettingsTab::Zenith, "Zenith"),
     ];
-    let tw = (panel.w - pad * 2.0) / 4.0;
+    let tw = (panel.w - pad * 2.0) / 3.0;
     let rail_r = Rect::new(panel.x + pad, rail_y, panel.w - pad * 2.0, 28.0);
     gpu.fill_rounded_rect(rail_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.06 * prog));
     for (i, (tab, lbl)) in tabs.into_iter().enumerate() {
@@ -728,16 +726,26 @@ pub fn render_settings(
         view.hit_map.push(tr, HarborAction::Settings(SettingsAction::SelectTab(tab)));
     }
 
-    let mut ry = rail_y + 40.0;
+    let content_top = rail_y + 38.0;
+    let content_h = (panel.bottom() - content_top - 12.0).max(40.0);
+    let content_w = panel.w - pad * 2.0 - 8.0;
+    let content_r = Rect::new(panel.x + pad, content_top, content_w, content_h);
+    let visible = |r: Rect| r.bottom() > content_r.y && r.y < content_r.bottom();
+
+    gpu.push_clip(content_r);
+    let start_y = content_top - view.settings_scroll;
+    let mut ry = start_y;
     let cfg: &HorizonConfig = &snap.config;
     let draw_toggle = |gpu: &mut GpuSurface, view: &mut HarborView, label: &str, on: bool, act: SettingsAction, y: &mut f32| {
-        let row = Rect::new(panel.x + pad, *y, panel.w - pad * 2.0, 30.0);
-        gpu.draw_text(label, Rect::new(row.x, row.y, row.w - 48.0, row.h), 11.5, Color::TEXT_PRIMARY.with_alpha(0.92 * prog), FontKind::Body, TextAlign::Left);
-        let sw = Rect::new(row.right() - 36.0, row.center_y() - 9.0, 36.0, 18.0);
-        gpu.fill_rounded_rect(sw, 9.0, if on { Color::from_rgb_f32(snap.accent.rgb, 0.9 * prog) } else { Color::rgba(1.0, 1.0, 1.0, 0.14 * prog) });
-        let knob_x = if on { sw.right() - 9.0 } else { sw.x + 9.0 };
-        gpu.fill_circle(knob_x, sw.center_y(), 6.5, Color::TEXT_PRIMARY.with_alpha(prog));
-        view.hit_map.push(row, HarborAction::Settings(act));
+        let row = Rect::new(content_r.x, *y, content_w, 30.0);
+        if visible(row) {
+            gpu.draw_text(label, Rect::new(row.x, row.y, row.w - 48.0, row.h), 11.5, Color::TEXT_PRIMARY.with_alpha(0.92 * prog), FontKind::Body, TextAlign::Left);
+            let sw = Rect::new(row.right() - 36.0, row.center_y() - 9.0, 36.0, 18.0);
+            gpu.fill_rounded_rect(sw, 9.0, if on { Color::from_rgb_f32(snap.accent.rgb, 0.9 * prog) } else { Color::rgba(1.0, 1.0, 1.0, 0.14 * prog) });
+            let knob_x = if on { sw.right() - 9.0 } else { sw.x + 9.0 };
+            gpu.fill_circle(knob_x, sw.center_y(), 6.5, Color::TEXT_PRIMARY.with_alpha(prog));
+            view.hit_map.push(row, HarborAction::Settings(act));
+        }
         *y += 33.0;
     };
 
@@ -747,160 +755,219 @@ pub fn render_settings(
             draw_toggle(gpu, view, "Ocultar barra nativa de Windows", cfg.hide_native_taskbar, SettingsAction::ToggleHideTaskbar, &mut ry);
             draw_toggle(gpu, view, "Auto-ocultado inteligente (Smart)", cfg.smart_auto_hide, SettingsAction::ToggleSmartAutoHide, &mut ry);
             draw_toggle(gpu, view, "Ocultar en pantalla completa", cfg.auto_hide_fullscreen, SettingsAction::ToggleFullscreenHide, &mut ry);
-            draw_toggle(gpu, view, "Reloj formato 24h", cfg.use_24h, SettingsAction::Toggle24h, &mut ry);
-            draw_toggle(gpu, view, "Mostrar segundos en reloj", cfg.show_seconds, SettingsAction::ToggleSeconds, &mut ry);
 
-            let hk_row = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0, 30.0);
-            gpu.draw_text("Atajo del lanzador", Rect::new(hk_row.x, hk_row.y, 200.0, 30.0), 11.5, Color::TEXT_PRIMARY.with_alpha(0.92 * prog), FontKind::Body, TextAlign::Left);
-            let hk_btn = Rect::new(hk_row.right() - 108.0, hk_row.center_y() - 12.0, 108.0, 24.0);
-            gpu.fill_rounded_rect(hk_btn, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.1 * prog));
-            let hk_lbl = match cfg.hotkey_preset.as_str() {
-                "ctrl_space" => "Ctrl + Esp",
-                "alt_q" => "Alt + Q",
-                "none" => "Desactivado",
-                _ => "Alt + Esp",
-            };
-            gpu.draw_text(hk_lbl, hk_btn, 10.5, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::Mono, TextAlign::Center);
-            view.hit_map.push(hk_btn, HarborAction::Settings(SettingsAction::CycleHotkey));
-            ry += 40.0;
+            ry += 4.0;
+            let op_lbl_r = Rect::new(content_r.x, ry, 260.0, 20.0);
+            let op_r = Rect::new(content_r.x, ry + 22.0, content_w, 20.0);
+            if visible(Rect::new(content_r.x, ry, content_w, 44.0)) {
+                gpu.draw_text(&format!("Opacidad del cristal · {:.0}%", cfg.glass_opacity * 100.0), op_lbl_r, 11.5, Color::TEXT_PRIMARY.with_alpha(0.92 * prog), FontKind::Body, TextAlign::Left);
+                let frac = ((cfg.glass_opacity - 0.50) / 0.45).clamp(0.0, 1.0);
+                gpu.draw_slider(op_r, frac, snap.accent.rgb, false, false);
+                view.hit_map.push(op_r, HarborAction::Settings(SettingsAction::OpacitySlider(op_r)));
+            }
+            ry += 50.0;
 
-            let res_btn = Rect::new(panel.x + pad, ry, 210.0, 28.0);
-            gpu.fill_rounded_rect(res_btn, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-            gpu.draw_text("Restaurar barra nativa ahora", res_btn, 10.5, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
-            view.hit_map.push(res_btn, HarborAction::Settings(SettingsAction::RestoreTaskbarNow));
+            let sp_lbl_r = Rect::new(content_r.x, ry, 180.0, 18.0);
+            let bw = (content_w - 12.0) / 3.0;
+            if visible(Rect::new(content_r.x, ry, content_w, 48.0)) {
+                gpu.draw_text("Físicas de animación", sp_lbl_r, 11.0, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
+                for (i, (id, lbl)) in [("suave", "Suave"), ("gelatina", "Gelatina"), ("extremo", "Extremo")].into_iter().enumerate() {
+                    let br = Rect::new(content_r.x + i as f32 * (bw + 6.0), ry + 20.0, bw, 26.0);
+                    let active = cfg.spring_preset == id;
+                    gpu.fill_rounded_rect(br, 9.0, if active { Color::TEXT_PRIMARY.with_alpha(0.9 * prog) } else { Color::rgba(1.0, 1.0, 1.0, 0.08 * prog) });
+                    gpu.draw_text(lbl, br, 11.0, if active { Color::GLASS_BASE.with_alpha(prog) } else { Color::TEXT_SECONDARY.with_alpha(prog) }, FontKind::BodyMedium, TextAlign::Center);
+                    view.hit_map.push(br, HarborAction::Settings(SettingsAction::SetSpring(id.into())));
+                }
+            }
+            ry += 56.0;
+
+            let hk_row = Rect::new(content_r.x, ry, content_w, 30.0);
+            if visible(hk_row) {
+                gpu.draw_text("Atajo secundario del lanzador", Rect::new(hk_row.x, hk_row.y, 220.0, 30.0), 11.5, Color::TEXT_PRIMARY.with_alpha(0.92 * prog), FontKind::Body, TextAlign::Left);
+                let hk_btn = Rect::new(hk_row.right() - 108.0, hk_row.center_y() - 12.0, 108.0, 24.0);
+                gpu.fill_rounded_rect(hk_btn, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.1 * prog));
+                let hk_lbl = match cfg.hotkey_preset.as_str() {
+                    "ctrl_space" => "Ctrl + Esp",
+                    "alt_q" => "Alt + Q",
+                    "none" => "Desactivado",
+                    _ => "Alt + Esp",
+                };
+                gpu.draw_text(hk_lbl, hk_btn, 10.5, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::Mono, TextAlign::Center);
+                view.hit_map.push(hk_btn, HarborAction::Settings(SettingsAction::CycleHotkey));
+            }
+            ry += 38.0;
+
+            let res_btn = Rect::new(content_r.x, ry, 210.0, 28.0);
+            if visible(res_btn) {
+                gpu.fill_rounded_rect(res_btn, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+                gpu.draw_text("Restaurar barra nativa ahora", res_btn, 10.5, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
+                view.hit_map.push(res_btn, HarborAction::Settings(SettingsAction::RestoreTaskbarNow));
+            }
+            ry += 36.0;
         }
-        SettingsTab::Glass => {
-            gpu.draw_text(&format!("Opacidad del cristal · {:.0}%", cfg.glass_opacity * 100.0), Rect::new(panel.x + pad, ry, 260.0, 20.0), 11.5, Color::TEXT_PRIMARY.with_alpha(0.92 * prog), FontKind::Body, TextAlign::Left);
-            let op_r = Rect::new(panel.x + pad, ry + 22.0, panel.w - pad * 2.0, 20.0);
-            let frac = ((cfg.glass_opacity - 0.50) / 0.45).clamp(0.0, 1.0);
-            gpu.draw_slider(op_r, frac, snap.accent.rgb, false, false);
-            view.hit_map.push(op_r, HarborAction::Settings(SettingsAction::OpacitySlider(op_r)));
-            ry += 52.0;
-
-            gpu.draw_text("Físicas de animación", Rect::new(panel.x + pad, ry, 180.0, 18.0), 11.0, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
-            ry += 22.0;
-            let bw = (panel.w - pad * 2.0 - 12.0) / 3.0;
-            for (i, (id, lbl)) in [("suave", "Suave"), ("gelatina", "Gelatina"), ("extremo", "Extremo")].into_iter().enumerate() {
-                let br = Rect::new(panel.x + pad + i as f32 * (bw + 6.0), ry, bw, 26.0);
-                let active = cfg.spring_preset == id;
-                gpu.fill_rounded_rect(br, 9.0, if active { Color::TEXT_PRIMARY.with_alpha(0.9 * prog) } else { Color::rgba(1.0, 1.0, 1.0, 0.08 * prog) });
-                gpu.draw_text(lbl, br, 11.0, if active { Color::GLASS_BASE.with_alpha(prog) } else { Color::TEXT_SECONDARY.with_alpha(prog) }, FontKind::BodyMedium, TextAlign::Center);
-                view.hit_map.push(br, HarborAction::Settings(SettingsAction::SetSpring(id.into())));
+        SettingsTab::Harbor => {
+            draw_toggle(gpu, view, "Mostrar Dock inferior Harbor", cfg.show_harbor, SettingsAction::ToggleHarbor, &mut ry);
+            ry += 4.0;
+            let bw = (content_w - 12.0) / 3.0;
+            if visible(Rect::new(content_r.x, ry, content_w, 48.0)) {
+                gpu.draw_text("Tamaño de iconos del Dock", Rect::new(content_r.x, ry, 220.0, 18.0), 11.0, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
+                for (i, (id, lbl)) in [("compacto", "Compacto"), ("estandar", "Estándar"), ("amplio", "Amplio")].into_iter().enumerate() {
+                    let br = Rect::new(content_r.x + i as f32 * (bw + 6.0), ry + 20.0, bw, 26.0);
+                    let active = cfg.icon_size == id;
+                    gpu.fill_rounded_rect(br, 9.0, if active { Color::TEXT_PRIMARY.with_alpha(0.9 * prog) } else { Color::rgba(1.0, 1.0, 1.0, 0.08 * prog) });
+                    gpu.draw_text(lbl, br, 11.0, if active { Color::GLASS_BASE.with_alpha(prog) } else { Color::TEXT_SECONDARY.with_alpha(prog) }, FontKind::BodyMedium, TextAlign::Center);
+                    view.hit_map.push(br, HarborAction::Settings(SettingsAction::SetIconSize(id.into())));
+                }
             }
-            ry += 38.0;
-
-            gpu.draw_text("Tamaño de iconos del Dock", Rect::new(panel.x + pad, ry, 200.0, 18.0), 11.0, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
-            ry += 22.0;
-            for (i, (id, lbl)) in [("compacto", "Compacto"), ("estandar", "Estándar"), ("amplio", "Amplio")].into_iter().enumerate() {
-                let br = Rect::new(panel.x + pad + i as f32 * (bw + 6.0), ry, bw, 26.0);
-                let active = cfg.icon_size == id;
-                gpu.fill_rounded_rect(br, 9.0, if active { Color::TEXT_PRIMARY.with_alpha(0.9 * prog) } else { Color::rgba(1.0, 1.0, 1.0, 0.08 * prog) });
-                gpu.draw_text(lbl, br, 11.0, if active { Color::GLASS_BASE.with_alpha(prog) } else { Color::TEXT_SECONDARY.with_alpha(prog) }, FontKind::BodyMedium, TextAlign::Center);
-                view.hit_map.push(br, HarborAction::Settings(SettingsAction::SetIconSize(id.into())));
-            }
-            ry += 38.0;
+            ry += 56.0;
 
             draw_toggle(gpu, view, "Mostrar etiquetas al pasar el ratón", cfg.show_hover_labels, SettingsAction::ToggleHoverLabels, &mut ry);
             draw_toggle(gpu, view, "Quick-Kill con clic central en Dock", cfg.quick_kill_enabled, SettingsAction::ToggleQuickKill, &mut ry);
             draw_toggle(gpu, view, "Minimizar app enfocada al hacer clic", cfg.minimize_on_click, SettingsAction::ToggleMinimizeOnClick, &mut ry);
-            draw_toggle(gpu, view, "Mostrar barra superior Zenith", cfg.show_zenith, SettingsAction::ToggleZenith, &mut ry);
-            draw_toggle(gpu, view, "Mostrar Dock inferior Harbor", cfg.show_harbor, SettingsAction::ToggleHarbor, &mut ry);
-        }
-        SettingsTab::Apps => {
-            let ew = &cfg.enabled_widgets;
-            draw_toggle(gpu, view, "Widget Reloj y Agenda (.ics)", ew.clock, SettingsAction::ToggleWidget("clock"), &mut ry);
-            draw_toggle(gpu, view, "Widget Música y Letras LRCLIB", ew.music, SettingsAction::ToggleWidget("music"), &mut ry);
-            draw_toggle(gpu, view, "Widget Temporizadores y Cronómetro", ew.timers, SettingsAction::ToggleWidget("timers"), &mut ry);
-            draw_toggle(gpu, view, "Widget Sistema, Clima y Bluetooth", ew.system, SettingsAction::ToggleWidget("system"), &mut ry);
-            draw_toggle(gpu, view, "Widget Notificaciones Windows", ew.notifications, SettingsAction::ToggleWidget("notifications"), &mut ry);
-            draw_toggle(gpu, view, "Widget Archivos (Shelf drag-and-drop)", ew.shelf, SettingsAction::ToggleWidget("shelf"), &mut ry);
-            draw_toggle(gpu, view, "Widget Antigravity (IA)", ew.chat, SettingsAction::ToggleWidget("chat"), &mut ry);
             draw_toggle(gpu, view, "Mostrar Enlace Móvil (Phone Link) en Dock", cfg.show_phone_link, SettingsAction::TogglePhoneLink, &mut ry);
-
-            // City input row + Save + Sync ICS
-            let field_r = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0 - 156.0, 26.0);
-            let focused = view.active_settings_field == Some(SettingsField::WeatherCity);
-            gpu.fill_rounded_rect(field_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if focused { 0.13 * prog } else { 0.06 * prog }));
-            let txt = if view.weather_city_input.is_empty() { "Ciudad clima (auto)" } else { &view.weather_city_input };
-            gpu.draw_text(txt, Rect::new(field_r.x + 8.0, field_r.y, field_r.w - 16.0, field_r.h), 10.5, if view.weather_city_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Body, TextAlign::Left);
-            view.hit_map.push(field_r, HarborAction::Settings(SettingsAction::FocusWeatherCity));
-
-            let save_r = Rect::new(field_r.right() + 6.0, ry, 68.0, 26.0);
-            gpu.fill_rounded_rect(save_r, 8.0, Color::from_rgb_f32(snap.accent.rgb, 0.85 * prog));
-            gpu.draw_text("Guardar", save_r, 10.5, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
-            view.hit_map.push(save_r, HarborAction::Settings(SettingsAction::SaveWeatherCity));
-
-            let sync_r = Rect::new(save_r.right() + 6.0, ry, 76.0, 26.0);
-            gpu.fill_rounded_rect(sync_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-            gpu.draw_text("Sync .ics", sync_r, 10.5, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
-            view.hit_map.push(sync_r, HarborAction::Settings(SettingsAction::SyncCalendars));
-            ry += 32.0;
-
-            let cal_r = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0 - 78.0, 24.0);
-            let cal_foc = view.active_settings_field == Some(SettingsField::CalendarUrl);
-            gpu.fill_rounded_rect(cal_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if cal_foc { 0.13 * prog } else { 0.06 * prog }));
-            let cal_txt = if view.calendar_url_input.is_empty() { "Pegar URL calendario .ics" } else { &view.calendar_url_input };
-            gpu.draw_text(cal_txt, Rect::new(cal_r.x + 8.0, cal_r.y, cal_r.w - 16.0, cal_r.h), 10.0, if view.calendar_url_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Body, TextAlign::Left);
-            view.hit_map.push(cal_r, HarborAction::Settings(SettingsAction::FocusCalendarUrl));
-
-            let add_cal_r = Rect::new(cal_r.right() + 6.0, ry, 72.0, 24.0);
-            gpu.fill_rounded_rect(add_cal_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
-            gpu.draw_text("+ .ics", add_cal_r, 10.0, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::Mono, TextAlign::Center);
-            view.hit_map.push(add_cal_r, HarborAction::Settings(SettingsAction::AddCalendar));
-            ry += 30.0;
-
-            let mode_btn = Rect::new(panel.x + pad, ry, 190.0, 22.0);
-            gpu.fill_rounded_rect(mode_btn, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.07 * prog));
-            gpu.draw_text(&format!("Modo IA: {} ({} cal)", if cfg.agy_mode == "deep" { "Profundo" } else { "Rápido" }, cfg.calendars.len()), mode_btn, 10.0, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::Mono, TextAlign::Center);
-            view.hit_map.push(mode_btn, HarborAction::Settings(SettingsAction::ToggleAgyMode));
         }
-        SettingsTab::Voice => {
+        SettingsTab::Zenith => {
+            draw_toggle(gpu, view, "Mostrar barra superior Zenith", cfg.show_zenith, SettingsAction::ToggleZenith, &mut ry);
+            draw_toggle(gpu, view, "Reloj formato 24h", cfg.use_24h, SettingsAction::Toggle24h, &mut ry);
+            draw_toggle(gpu, view, "Mostrar segundos en reloj", cfg.show_seconds, SettingsAction::ToggleSeconds, &mut ry);
+
+            ry += 4.0;
+            if visible(Rect::new(content_r.x, ry, content_w, 16.0)) {
+                gpu.draw_hairline_h(content_r.x, content_r.right(), ry);
+                gpu.draw_text("Widgets visibles", Rect::new(content_r.x, ry + 6.0, 200.0, 16.0), 10.5, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
+            }
+            ry += 26.0;
+
+            let ew = &cfg.enabled_widgets;
+            draw_toggle(gpu, view, "Reloj y Agenda (.ics)", ew.clock, SettingsAction::ToggleWidget("clock"), &mut ry);
+            draw_toggle(gpu, view, "Música y Letras LRCLIB", ew.music, SettingsAction::ToggleWidget("music"), &mut ry);
+            draw_toggle(gpu, view, "Temporizadores y Cronómetro", ew.timers, SettingsAction::ToggleWidget("timers"), &mut ry);
+            draw_toggle(gpu, view, "Sistema, Clima y Bluetooth", ew.system, SettingsAction::ToggleWidget("system"), &mut ry);
+            draw_toggle(gpu, view, "Notificaciones Windows", ew.notifications, SettingsAction::ToggleWidget("notifications"), &mut ry);
+            draw_toggle(gpu, view, "Archivos (Shelf drag-and-drop)", ew.shelf, SettingsAction::ToggleWidget("shelf"), &mut ry);
+            draw_toggle(gpu, view, "Antigravity (IA)", ew.chat, SettingsAction::ToggleWidget("chat"), &mut ry);
+
+            ry += 4.0;
+            if visible(Rect::new(content_r.x, ry, content_w, 16.0)) {
+                gpu.draw_hairline_h(content_r.x, content_r.right(), ry);
+                gpu.draw_text("Avisos, Clima y Voz", Rect::new(content_r.x, ry + 6.0, 220.0, 16.0), 10.5, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
+            }
+            ry += 26.0;
+
             draw_toggle(gpu, view, "Mostrar banners de notificaciones", cfg.show_notifications, SettingsAction::ToggleNotifications, &mut ry);
             draw_toggle(gpu, view, "No molestar (silenciar avisos)", cfg.dnd_enabled, SettingsAction::ToggleDnd, &mut ry);
             draw_toggle(gpu, view, "Letras sincronizadas en la píldora", cfg.hud_lyrics, SettingsAction::ToggleHudLyrics, &mut ry);
             draw_toggle(gpu, view, "HUD de llamadas y Discord Voice", cfg.show_call_hud, SettingsAction::ToggleCallHud, &mut ry);
             draw_toggle(gpu, view, "Baterías Bluetooth / Gamepad", cfg.show_bluetooth_hud, SettingsAction::ToggleBluetoothHud, &mut ry);
 
-            ry += 4.0;
-            gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, ry);
-            ry += 10.0;
-            gpu.draw_text("Discord Voice RPC (DPAPI cifrado)", Rect::new(panel.x + pad, ry, 260.0, 16.0), 11.0, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
-            ry += 22.0;
+            let field_r = Rect::new(content_r.x, ry + 4.0, content_w - 156.0, 26.0);
+            if visible(Rect::new(content_r.x, ry, content_w, 32.0)) {
+                let focused = view.active_settings_field == Some(SettingsField::WeatherCity);
+                gpu.fill_rounded_rect(field_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if focused { 0.13 * prog } else { 0.06 * prog }));
+                let txt = if view.weather_city_input.is_empty() { "Ciudad clima (auto)" } else { &view.weather_city_input };
+                gpu.draw_text(txt, Rect::new(field_r.x + 8.0, field_r.y, field_r.w - 16.0, field_r.h), 10.5, if view.weather_city_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Body, TextAlign::Left);
+                view.hit_map.push(field_r, HarborAction::Settings(SettingsAction::FocusWeatherCity));
 
-            let id_r = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0, 26.0);
-            let id_foc = view.active_settings_field == Some(SettingsField::DiscordClientId);
-            gpu.fill_rounded_rect(id_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if id_foc { 0.13 * prog } else { 0.06 * prog }));
-            let id_txt = if view.discord_client_id_input.is_empty() { "Discord Client ID" } else { &view.discord_client_id_input };
-            gpu.draw_text(id_txt, Rect::new(id_r.x + 8.0, id_r.y, id_r.w - 16.0, id_r.h), 10.5, if view.discord_client_id_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Mono, TextAlign::Left);
-            view.hit_map.push(id_r, HarborAction::Settings(SettingsAction::FocusDiscordClientId));
+                let save_r = Rect::new(field_r.right() + 6.0, field_r.y, 68.0, 26.0);
+                gpu.fill_rounded_rect(save_r, 8.0, Color::from_rgb_f32(snap.accent.rgb, 0.85 * prog));
+                gpu.draw_text("Guardar", save_r, 10.5, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
+                view.hit_map.push(save_r, HarborAction::Settings(SettingsAction::SaveWeatherCity));
+
+                let sync_r = Rect::new(save_r.right() + 6.0, field_r.y, 76.0, 26.0);
+                gpu.fill_rounded_rect(sync_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+                gpu.draw_text("Sync .ics", sync_r, 10.5, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
+                view.hit_map.push(sync_r, HarborAction::Settings(SettingsAction::SyncCalendars));
+            }
+            ry += 36.0;
+
+            let cal_r = Rect::new(content_r.x, ry, content_w - 78.0, 24.0);
+            if visible(Rect::new(content_r.x, ry, content_w, 26.0)) {
+                let cal_foc = view.active_settings_field == Some(SettingsField::CalendarUrl);
+                gpu.fill_rounded_rect(cal_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if cal_foc { 0.13 * prog } else { 0.06 * prog }));
+                let cal_txt = if view.calendar_url_input.is_empty() { "Pegar URL calendario .ics" } else { &view.calendar_url_input };
+                gpu.draw_text(cal_txt, Rect::new(cal_r.x + 8.0, cal_r.y, cal_r.w - 16.0, cal_r.h), 10.0, if view.calendar_url_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Body, TextAlign::Left);
+                view.hit_map.push(cal_r, HarborAction::Settings(SettingsAction::FocusCalendarUrl));
+
+                let add_cal_r = Rect::new(cal_r.right() + 6.0, ry, 72.0, 24.0);
+                gpu.fill_rounded_rect(add_cal_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
+                gpu.draw_text("+ .ics", add_cal_r, 10.0, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::Mono, TextAlign::Center);
+                view.hit_map.push(add_cal_r, HarborAction::Settings(SettingsAction::AddCalendar));
+            }
             ry += 32.0;
 
-            let sec_r = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0, 26.0);
-            let sec_foc = view.active_settings_field == Some(SettingsField::DiscordSecret);
-            gpu.fill_rounded_rect(sec_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if sec_foc { 0.13 * prog } else { 0.06 * prog }));
-            let masked: String = if view.discord_secret_input.is_empty() {
-                "Client Secret (opcional si ya guardado)".to_string()
-            } else {
-                "•".repeat(view.discord_secret_input.chars().count().min(32))
-            };
-            gpu.draw_text(&masked, Rect::new(sec_r.x + 8.0, sec_r.y, sec_r.w - 16.0, sec_r.h), 10.5, if view.discord_secret_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Mono, TextAlign::Left);
-            view.hit_map.push(sec_r, HarborAction::Settings(SettingsAction::FocusDiscordSecret));
+            let mode_btn = Rect::new(content_r.x, ry, 210.0, 24.0);
+            if visible(mode_btn) {
+                gpu.fill_rounded_rect(mode_btn, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.07 * prog));
+                gpu.draw_text(&format!("Modo IA: {} ({} cal)", if cfg.agy_mode == "deep" { "Profundo" } else { "Rápido" }, cfg.calendars.len()), mode_btn, 10.0, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::Mono, TextAlign::Center);
+                view.hit_map.push(mode_btn, HarborAction::Settings(SettingsAction::ToggleAgyMode));
+            }
             ry += 34.0;
 
-            let conn_r = Rect::new(panel.x + pad, ry, 130.0, 28.0);
-            gpu.fill_rounded_rect(conn_r, 9.0, Color::from_rgb_f32(snap.accent.rgb, 0.85 * prog));
-            gpu.draw_text("Conectar RPC", conn_r, 11.0, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
-            view.hit_map.push(conn_r, HarborAction::Settings(SettingsAction::ConnectDiscord));
-
-            let disc_r = Rect::new(conn_r.right() + 8.0, ry, 108.0, 28.0);
-            gpu.fill_rounded_rect(disc_r, 9.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-            gpu.draw_text("Desconectar", disc_r, 11.0, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::Body, TextAlign::Center);
-            view.hit_map.push(disc_r, HarborAction::Settings(SettingsAction::DisconnectDiscord));
-
-            if let Some(ref st) = snap.discord_status {
-                gpu.draw_text(st, Rect::new(disc_r.right() + 10.0, ry, panel.right() - pad - disc_r.right() - 10.0, 28.0), 10.0, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::Body, TextAlign::Left);
+            if visible(Rect::new(content_r.x, ry, content_w, 22.0)) {
+                gpu.draw_hairline_h(content_r.x, content_r.right(), ry);
+                gpu.draw_text("Discord Voice RPC (DPAPI cifrado)", Rect::new(content_r.x, ry + 6.0, 260.0, 16.0), 10.5, Color::TEXT_MUTED.with_alpha(prog), FontKind::BodyMedium, TextAlign::Left);
             }
+            ry += 28.0;
+
+            let id_r = Rect::new(content_r.x, ry, content_w, 26.0);
+            if visible(id_r) {
+                let id_foc = view.active_settings_field == Some(SettingsField::DiscordClientId);
+                gpu.fill_rounded_rect(id_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if id_foc { 0.13 * prog } else { 0.06 * prog }));
+                let id_txt = if view.discord_client_id_input.is_empty() { "Discord Client ID" } else { &view.discord_client_id_input };
+                gpu.draw_text(id_txt, Rect::new(id_r.x + 8.0, id_r.y, id_r.w - 16.0, id_r.h), 10.5, if view.discord_client_id_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Mono, TextAlign::Left);
+                view.hit_map.push(id_r, HarborAction::Settings(SettingsAction::FocusDiscordClientId));
+            }
+            ry += 32.0;
+
+            let sec_r = Rect::new(content_r.x, ry, content_w, 26.0);
+            if visible(sec_r) {
+                let sec_foc = view.active_settings_field == Some(SettingsField::DiscordSecret);
+                gpu.fill_rounded_rect(sec_r, 8.0, Color::rgba(1.0, 1.0, 1.0, if sec_foc { 0.13 * prog } else { 0.06 * prog }));
+                let masked: String = if view.discord_secret_input.is_empty() {
+                    "Client Secret (opcional si ya guardado)".to_string()
+                } else {
+                    "•".repeat(view.discord_secret_input.chars().count().min(32))
+                };
+                gpu.draw_text(&masked, Rect::new(sec_r.x + 8.0, sec_r.y, sec_r.w - 16.0, sec_r.h), 10.5, if view.discord_secret_input.is_empty() { Color::TEXT_MUTED.with_alpha(prog) } else { Color::TEXT_PRIMARY.with_alpha(prog) }, FontKind::Mono, TextAlign::Left);
+                view.hit_map.push(sec_r, HarborAction::Settings(SettingsAction::FocusDiscordSecret));
+            }
+            ry += 34.0;
+
+            let conn_r = Rect::new(content_r.x, ry, 130.0, 28.0);
+            if visible(conn_r) {
+                gpu.fill_rounded_rect(conn_r, 9.0, Color::from_rgb_f32(snap.accent.rgb, 0.85 * prog));
+                gpu.draw_text("Conectar RPC", conn_r, 11.0, Color::TEXT_PRIMARY.with_alpha(prog), FontKind::BodyMedium, TextAlign::Center);
+                view.hit_map.push(conn_r, HarborAction::Settings(SettingsAction::ConnectDiscord));
+
+                let disc_r = Rect::new(conn_r.right() + 8.0, ry, 108.0, 28.0);
+                gpu.fill_rounded_rect(disc_r, 9.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+                gpu.draw_text("Desconectar", disc_r, 11.0, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::Body, TextAlign::Center);
+                view.hit_map.push(disc_r, HarborAction::Settings(SettingsAction::DisconnectDiscord));
+
+                if let Some(ref st) = snap.discord_status {
+                    gpu.draw_text(st, Rect::new(disc_r.right() + 10.0, ry, content_r.right() - disc_r.right() - 10.0, 28.0), 10.0, Color::TEXT_SECONDARY.with_alpha(prog), FontKind::Body, TextAlign::Left);
+                }
+            }
+            ry += 36.0;
         }
+    }
+    gpu.pop_clip();
+
+    let total_h = (ry - start_y).max(0.0);
+    view.settings_max_scroll = (total_h - content_h).max(0.0);
+    view.settings_scroll = view.settings_scroll.clamp(0.0, view.settings_max_scroll);
+
+    if view.settings_max_scroll > 1.0 {
+        let track_r = Rect::new(panel.right() - 10.0, content_top + 2.0, 3.0, content_h - 4.0);
+        gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+        let thumb_h = (track_r.h * (content_h / total_h)).clamp(22.0, track_r.h);
+        let frac = (view.settings_scroll / view.settings_max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
+        gpu.fill_rounded_rect(
+            Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
+            1.5,
+            Color::rgba(1.0, 1.0, 1.0, 0.34 * prog),
+        );
     }
 
     gpu.pop_clip();
