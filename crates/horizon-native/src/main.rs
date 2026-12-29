@@ -22,9 +22,23 @@ fn run_windows_app() -> Result<(), String> {
     };
     use horizon_core::bluetooth::get_bluetooth_devices;
     use horizon_core::calendar::fetch_calendar_events;
+    use horizon_core::call::{focus_call_window, get_call_state, toggle_deafen, toggle_mic_mute};
+    use horizon_core::discord_rpc::{
+        discord_toggle_deafen, discord_toggle_mute, get_discord_voice_state, is_discord_connected,
+        reconnect_discord_rpc,
+    };
     use horizon_core::hotkey::{HotkeyEvent, start_hotkey_listener};
-    use horizon_core::launcher::{get_installed_apps, get_pinned_apps};
+    use horizon_core::launcher::{get_installed_apps, get_pinned_apps, write_clipboard_text};
     use horizon_core::media::{ParsedLyrics, fetch_lyrics, get_media_state, media_control, media_seek};
+    use horizon_core::notifications::{
+        PolledNotification, get_dnd, get_latest_notification_id, get_notification_history,
+        incoming_calls_suppressed, notification_exists, notifications_enabled,
+        poll_new_notifications, set_dnd, set_notifications_enabled, suppress_incoming_calls_for_ms,
+    };
+    use horizon_core::shelf::{
+        add_shelf_paths, clear_shelf_items, get_shelf_items, open_shelf_item, pick_files_dialog,
+        remove_shelf_item, reveal_in_explorer,
+    };
     use horizon_core::storage::{load_config, record_launch_frecency, save_config};
     use horizon_core::system_stats::{get_system_stats, get_weather};
     use horizon_core::taskbar;
@@ -65,7 +79,9 @@ fn run_windows_app() -> Result<(), String> {
     enable_per_monitor_dpi_v2();
     register_overlay_class("HorizonNativeOverlay")?;
 
-    let config = load_config();
+    let mut config = load_config();
+    config.dnd_enabled = get_dnd();
+    set_notifications_enabled(config.show_notifications);
     if config.hide_native_taskbar {
         taskbar::set_hidden(true);
     }
@@ -78,6 +94,7 @@ fn run_windows_app() -> Result<(), String> {
     let zx = mx + ((mw as i32 - zw_px as i32) / 2);
     let mut zenith_win =
         OverlayWindow::create("HorizonNativeOverlay", "Horizon Zenith", zx, my, zw_px, zh_px)?;
+    zenith_win.enable_drop_files();
     let scale_z = zenith_win.dpi_scale;
     let zw_dpi = (ZENITH_WIN_W * scale_z) as u32;
     let zh_dpi = (ZENITH_WIN_H * scale_z) as u32;
@@ -375,6 +392,163 @@ fn run_windows_app() -> Result<(), String> {
         }
     });
 
+    // Load Shelf items & initial Windows notification history
+    let notif_refresh_notify = Arc::new(tokio::sync::Notify::new());
+    let snap_shelf = Arc::clone(&shared_snap);
+    let z_gen_shelf = Arc::clone(&zenith_gen);
+    rt.spawn(async move {
+        let items = tokio::task::spawn_blocking(get_shelf_items)
+            .await
+            .unwrap_or_default();
+        if let Ok(mut g) = snap_shelf.lock() {
+            g.shelf_items = Arc::new(items);
+            z_gen_shelf.fetch_add(1, Ordering::Release);
+        }
+    });
+
+    // Notifications (wpndatabase.db) + Calls + Discord Voice RPC polling thread
+    let snap_notif = Arc::clone(&shared_snap);
+    let z_gen_notif = Arc::clone(&zenith_gen);
+    let notif_notify_poll = Arc::clone(&notif_refresh_notify);
+    rt.spawn(async move {
+        let (mut last_id, initial_history) = tokio::task::spawn_blocking(|| {
+            (get_latest_notification_id(), get_notification_history(24))
+        })
+        .await
+        .unwrap_or((0, Vec::new()));
+
+        if let Ok(mut g) = snap_notif.lock() {
+            g.notifications = Arc::new(initial_history);
+            z_gen_notif.fetch_add(1, Ordering::Release);
+        }
+
+        let mut last_call_poll = Instant::now() - Duration::from_secs(10);
+        let mut last_discord_try = Instant::now() - Duration::from_secs(30);
+        loop {
+            let (show_call, show_discord, dnd, discord_cid) = snap_notif
+                .lock()
+                .ok()
+                .map(|g| {
+                    (
+                        g.config.show_call_hud,
+                        g.config.show_discord_call_hud,
+                        g.config.dnd_enabled,
+                        g.config.discord_client_id.clone(),
+                    )
+                })
+                .unwrap_or((true, true, false, String::new()));
+
+            let cur_last = last_id;
+            let polled = tokio::task::spawn_blocking(move || poll_new_notifications(cur_last))
+                .await
+                .unwrap_or_default();
+            if !polled.is_empty() {
+                let mut history_dirty = false;
+                if let Ok(mut g) = snap_notif.lock() {
+                    for ev in polled {
+                        match ev {
+                            PolledNotification::Standard(n) => {
+                                if n.id > last_id {
+                                    last_id = n.id;
+                                }
+                                history_dirty = true;
+                                if notifications_enabled() && !dnd {
+                                    g.live_banner = Some(state::LiveBanner {
+                                        notif: n,
+                                        expires_at: Instant::now() + Duration::from_secs(5),
+                                    });
+                                    g.unread_notifs = g.unread_notifs.saturating_add(1);
+                                }
+                            }
+                            PolledNotification::IncomingCall(ic) => {
+                                if ic.id > last_id {
+                                    last_id = ic.id;
+                                }
+                                if !incoming_calls_suppressed() && !dnd && show_call {
+                                    g.incoming_call = Some(ic);
+                                }
+                            }
+                        }
+                    }
+                    z_gen_notif.fetch_add(1, Ordering::Release);
+                }
+                if history_dirty {
+                    let hist = tokio::task::spawn_blocking(|| get_notification_history(24))
+                        .await
+                        .unwrap_or_default();
+                    if let Ok(mut g) = snap_notif.lock() {
+                        g.notifications = Arc::new(hist);
+                        z_gen_notif.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+
+            // Clear dismissed incoming call if toast vanished from Windows DB
+            let ic_id = snap_notif
+                .lock()
+                .ok()
+                .and_then(|g| g.incoming_call.as_ref().map(|c| c.id));
+            if let Some(id) = ic_id {
+                let exists = tokio::task::spawn_blocking(move || notification_exists(id))
+                    .await
+                    .unwrap_or(true);
+                if !exists
+                    && let Ok(mut g) = snap_notif.lock()
+                {
+                    g.incoming_call = None;
+                    z_gen_notif.fetch_add(1, Ordering::Release);
+                }
+            }
+
+            // Call & Discord Voice polling (every 2.5s)
+            if last_call_poll.elapsed() >= Duration::from_millis(2500) {
+                last_call_poll = Instant::now();
+                let cs = tokio::task::spawn_blocking(move || {
+                    get_call_state(show_call, show_discord)
+                })
+                .await
+                .unwrap_or_default();
+                if let Ok(mut g) = snap_notif.lock()
+                    && g.call_state != cs
+                {
+                    g.call_state = cs;
+                    z_gen_notif.fetch_add(1, Ordering::Release);
+                }
+
+                if show_discord && !discord_cid.trim().is_empty() {
+                    if !is_discord_connected()
+                        && last_discord_try.elapsed() >= Duration::from_secs(20)
+                    {
+                        last_discord_try = Instant::now();
+                        let _ = reconnect_discord_rpc(&discord_cid).await;
+                    }
+                    if is_discord_connected() {
+                        let dv = get_discord_voice_state().await;
+                        if let Ok(mut g) = snap_notif.lock()
+                            && *g.discord_voice != dv
+                        {
+                            g.discord_voice = Arc::new(dv);
+                            z_gen_notif.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+                _ = notif_notify_poll.notified() => {
+                    let hist = tokio::task::spawn_blocking(|| get_notification_history(24))
+                        .await
+                        .unwrap_or_default();
+                    if let Ok(mut g) = snap_notif.lock() {
+                        g.notifications = Arc::new(hist);
+                        z_gen_notif.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        }
+    });
+
     let snap_apps = Arc::clone(&shared_snap);
     let h_gen_apps = Arc::clone(&harbor_gen);
     rt.spawn(async move {
@@ -639,11 +813,149 @@ fn run_windows_app() -> Result<(), String> {
                                         }
                                         zenith_gen.fetch_add(1, Ordering::Release);
                                     }
+                                    ZenithAction::ToggleDnd => {
+                                        let next = !snap.config.dnd_enabled;
+                                        let _ = set_dnd(next);
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.config.dnd_enabled = next;
+                                            let _ = save_config(&g.config);
+                                            snap.config.dnd_enabled = next;
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::RefreshNotifications => {
+                                        notif_refresh_notify.notify_one();
+                                    }
+                                    ZenithAction::ClickNotification(idx) => {
+                                        if let Some(n) = snap.notifications.get(idx) {
+                                            focus_call_window(&n.app);
+                                        }
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.unread_notifs = 0;
+                                        }
+                                    }
+                                    ZenithAction::ShelfAddFiles => {
+                                        let snap_s = Arc::clone(&shared_snap);
+                                        let z_gen_s = Arc::clone(&zenith_gen);
+                                        rt.spawn(async move {
+                                            let updated = tokio::task::spawn_blocking(|| {
+                                                let picked = pick_files_dialog();
+                                                if picked.is_empty() {
+                                                    return None;
+                                                }
+                                                add_shelf_paths(&picked).ok()
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            if let Some(items) = updated
+                                                && let Ok(mut g) = snap_s.lock()
+                                            {
+                                                g.shelf_items = Arc::new(items);
+                                                z_gen_s.fetch_add(1, Ordering::Release);
+                                            }
+                                        });
+                                    }
+                                    ZenithAction::ShelfClear => {
+                                        if let Ok(items) = clear_shelf_items()
+                                            && let Ok(mut g) = shared_snap.lock()
+                                        {
+                                            g.shelf_items = Arc::new(items);
+                                            snap.shelf_items = Arc::clone(&g.shelf_items);
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::ShelfOpen(idx) => {
+                                        if let Some(it) = snap.shelf_items.get(idx) {
+                                            let _ = open_shelf_item(&it.path);
+                                        }
+                                    }
+                                    ZenithAction::ShelfReveal(idx) => {
+                                        if let Some(it) = snap.shelf_items.get(idx) {
+                                            reveal_in_explorer(&it.path);
+                                        }
+                                    }
+                                    ZenithAction::ShelfCopyPath(idx) => {
+                                        if let Some(it) = snap.shelf_items.get(idx) {
+                                            let _ = write_clipboard_text(&it.path);
+                                        }
+                                    }
+                                    ZenithAction::ShelfRemove(idx) => {
+                                        if let Some(it) = snap.shelf_items.get(idx)
+                                            && let Ok(items) = remove_shelf_item(&it.id)
+                                            && let Ok(mut g) = shared_snap.lock()
+                                        {
+                                            g.shelf_items = Arc::new(items);
+                                            snap.shelf_items = Arc::clone(&g.shelf_items);
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::CallToggleMic => {
+                                        if is_discord_connected()
+                                            && snap.discord_voice.channel_name.is_some()
+                                        {
+                                            let _ = discord_toggle_mute();
+                                        } else {
+                                            let _ = toggle_mic_mute();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::CallToggleDeafen => {
+                                        if is_discord_connected()
+                                            && snap.discord_voice.channel_name.is_some()
+                                        {
+                                            let _ = discord_toggle_deafen();
+                                        } else {
+                                            let _ = toggle_deafen();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::CallFocus => {
+                                        if let Some(ref ic) = snap.incoming_call {
+                                            focus_call_window(&ic.app);
+                                            suppress_incoming_calls_for_ms(12_000);
+                                            if let Ok(mut g) = shared_snap.lock() {
+                                                g.incoming_call = None;
+                                                snap.incoming_call = None;
+                                            }
+                                            zenith_gen.fetch_add(1, Ordering::Release);
+                                        }
+                                    }
+                                    ZenithAction::DismissBanner => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.live_banner = None;
+                                            snap.live_banner = None;
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
                                     ZenithAction::PanelBg
                                     | ZenithAction::ToggleExpand
                                     | ZenithAction::SelectTab(_) => {}
                                 }
                             }
+                        }
+                        WindowEvent::DropFiles(paths) => {
+                            if let Ok(items) = add_shelf_paths(&paths)
+                                && let Ok(mut g) = shared_snap.lock()
+                            {
+                                g.shelf_items = Arc::new(items);
+                                snap.shelf_items = Arc::clone(&g.shelf_items);
+                            }
+                            zenith_view.expanded = true;
+                            zenith_view.tab = zenith_view::ZenithTab::Shelf;
+                            zenith_gen.fetch_add(1, Ordering::Release);
+                        }
+                        WindowEvent::MouseWheel(delta)
+                            if zenith_view.expanded
+                                && zenith_view.tab == zenith_view::ZenithTab::Notifications =>
+                        {
+                            zenith_view.notif_scroll = (zenith_view.notif_scroll - delta * 28.0).max(0.0);
+                        }
+                        WindowEvent::MouseWheel(delta)
+                            if zenith_view.expanded
+                                && zenith_view.tab == zenith_view::ZenithTab::Shelf =>
+                        {
+                            zenith_view.shelf_scroll = (zenith_view.shelf_scroll - delta * 28.0).max(0.0);
                         }
                         WindowEvent::MouseWheel(delta)
                             if zenith_view.expanded
@@ -787,11 +1099,31 @@ fn run_windows_app() -> Result<(), String> {
             }
         }
 
+        // Expire live notification banner after timeout
+        if snap
+            .live_banner
+            .as_ref()
+            .map(|b| Instant::now() >= b.expires_at)
+            .unwrap_or(false)
+        {
+            if let Ok(mut g) = shared_snap.lock() {
+                g.live_banner = None;
+                snap.live_banner = None;
+            }
+            zenith_gen.fetch_add(1, Ordering::Release);
+        }
+
         // Dynamic click-through strictly bounded to drawn glass surfaces & edge peek strips
+        // Also disable click-through when dragging files over Zenith Shelf area so WM_DROPFILES fires
+        let lbutton_down_early = is_left_mouse_down();
         let z_cursor = zenith_win.cursor_pos_logical();
+        let z_drag_hover = lbutton_down_early
+            && z_cursor
+                .map(|p| p.y >= 0.0 && p.y <= 90.0 && p.x >= 80.0 && p.x <= ZENITH_WIN_W - 80.0)
+                .unwrap_or(false);
         let z_peek = zenith_view.wants_peek(&snap, z_cursor);
         let z_interactive =
-            z_cursor.map(|p| zenith_view.has_hit(p)).unwrap_or(false) || z_peek;
+            z_cursor.map(|p| zenith_view.has_hit(p)).unwrap_or(false) || z_peek || z_drag_hover;
         zenith_win.set_click_through(!z_interactive);
 
         let h_cursor = harbor_win.cursor_pos_logical();

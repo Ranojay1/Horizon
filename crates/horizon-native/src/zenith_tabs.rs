@@ -926,3 +926,312 @@ pub fn timer_compact_label(snap: &AppSnapshot) -> Option<(String, f32, bool)> {
         _ => None,
     }
 }
+
+pub fn render_notifications_tab(
+    view: &mut ZenithView,
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+) {
+    // Top bar: DND toggle + unread count + refresh
+    let dnd = snap.config.dnd_enabled;
+    let dnd_r = Rect::new(body.x, body.y, 132.0, 26.0);
+    gpu.fill_rounded_rect(
+        dnd_r,
+        13.0,
+        if dnd {
+            Color::WARN.with_alpha(0.22 * a)
+        } else {
+            Color::rgba(1.0, 1.0, 1.0, 0.07 * a)
+        },
+    );
+    draw_vector_icon(
+        gpu,
+        if dnd { VectorIcon::BellOff } else { VectorIcon::Bell },
+        Rect::new(dnd_r.x + 9.0, dnd_r.center_y() - 7.0, 14.0, 14.0),
+        if dnd {
+            Color::WARN.with_alpha(a)
+        } else {
+            Color::TEXT_SECONDARY.with_alpha(a)
+        },
+    );
+    gpu.draw_text(
+        if dnd { "No molestar" } else { "Avisos activos" },
+        Rect::new(dnd_r.x + 28.0, dnd_r.y, dnd_r.w - 34.0, dnd_r.h),
+        10.5,
+        if dnd {
+            Color::WARN.with_alpha(a)
+        } else {
+            Color::TEXT_PRIMARY.with_alpha(0.9 * a)
+        },
+        FontKind::BodyMedium,
+        TextAlign::Left,
+    );
+    view.hit_map.push(dnd_r, ZenithAction::ToggleDnd);
+
+    let count_txt = format!("{} recientes", snap.notifications.len());
+    gpu.draw_text(
+        &count_txt,
+        Rect::new(body.right() - 140.0, body.y, 108.0, 26.0),
+        10.5,
+        Color::TEXT_MUTED.with_alpha(a),
+        FontKind::Mono,
+        TextAlign::Right,
+    );
+    let ref_r = Rect::new(body.right() - 26.0, body.y, 26.0, 26.0);
+    gpu.fill_circle(
+        ref_r.center_x(),
+        ref_r.center_y(),
+        13.0,
+        Color::rgba(1.0, 1.0, 1.0, 0.07 * a),
+    );
+    draw_vector_icon(
+        gpu,
+        VectorIcon::Refresh,
+        ref_r.inset(6.5),
+        Color::TEXT_SECONDARY.with_alpha(a),
+    );
+    view.hit_map.push(ref_r, ZenithAction::RefreshNotifications);
+
+    let list_top = body.y + 34.0;
+    gpu.draw_hairline_h(body.x, body.right(), list_top);
+
+    if snap.notifications.is_empty() {
+        gpu.draw_text(
+            "Sin notificaciones recientes en Windows",
+            Rect::new(body.x, list_top + 12.0, body.w, body.bottom() - list_top - 12.0),
+            12.0,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Center,
+        );
+        return;
+    }
+
+    let now_ms = horizon_core::timers::now_epoch_ms() as i64;
+    let row_h = 44.0;
+    let gap = 4.0;
+    let max_scroll = (snap.notifications.len().saturating_sub(4)) as f32 * (row_h + gap);
+    view.notif_scroll = view.notif_scroll.clamp(0.0, max_scroll);
+    let skip = (view.notif_scroll / (row_h + gap)).floor() as usize;
+
+    let mut ry = list_top + 8.0;
+    for (idx, n) in snap.notifications.iter().enumerate().skip(skip) {
+        if ry + row_h > body.bottom() {
+            break;
+        }
+        let rr = Rect::new(body.x, ry, body.w, row_h);
+        let hovered = view.hover == Some(ZenithAction::ClickNotification(idx));
+        gpu.fill_rounded_rect(
+            rr,
+            10.0,
+            Color::rgba(1.0, 1.0, 1.0, if hovered { 0.09 * a } else { 0.035 * a }),
+        );
+
+        let av_r = Rect::new(rr.x + 8.0, rr.center_y() - 13.0, 26.0, 26.0);
+        let drawn = n
+            .avatar_key
+            .as_deref()
+            .and_then(icons::get_cached_icon)
+            .map(|bmp| {
+                let k = n.avatar_key.as_deref().unwrap_or_default();
+                gpu.draw_bgra_bitmap_rounded(k, &bmp, av_r, 8.0, a);
+            })
+            .is_some();
+        if !drawn {
+            gpu.fill_rounded_rect(av_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.1 * a));
+            let ch = n.app.chars().next().unwrap_or('W').to_string();
+            gpu.draw_text(&ch, av_r, 11.5, Color::TEXT_PRIMARY.with_alpha(a), FontKind::DisplaySemiBold, TextAlign::Center);
+        }
+
+        let age_s = ((now_ms - n.timestamp_ms) / 1000).max(0);
+        let age_txt = if age_s < 60 {
+            "ahora".to_string()
+        } else if age_s < 3600 {
+            format!("{}m", age_s / 60)
+        } else if age_s < 86_400 {
+            format!("{}h", age_s / 3600)
+        } else {
+            format!("{}d", age_s / 86_400)
+        };
+
+        gpu.draw_text(
+            &format!("{} · {}", n.title, n.app),
+            Rect::new(av_r.right() + 10.0, rr.y + 4.0, rr.w - 94.0, 18.0),
+            11.5,
+            Color::TEXT_PRIMARY.with_alpha(0.95 * a),
+            FontKind::BodyMedium,
+            TextAlign::Left,
+        );
+        gpu.draw_text(
+            &age_txt,
+            Rect::new(rr.right() - 48.0, rr.y + 4.0, 40.0, 18.0),
+            9.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Mono,
+            TextAlign::Right,
+        );
+        if !n.body.is_empty() {
+            gpu.draw_text(
+                &n.body,
+                Rect::new(av_r.right() + 10.0, rr.y + 22.0, rr.w - 58.0, 16.0),
+                10.5,
+                Color::TEXT_SECONDARY.with_alpha(0.86 * a),
+                FontKind::Body,
+                TextAlign::Left,
+            );
+        }
+        view.hit_map.push(rr, ZenithAction::ClickNotification(idx));
+        ry += row_h + gap;
+    }
+}
+
+pub fn render_shelf_tab(
+    view: &mut ZenithView,
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+) {
+    // Top bar: Add files + count + Clear
+    let add_r = Rect::new(body.x, body.y, 108.0, 26.0);
+    gpu.fill_rounded_rect(add_r, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.11 * a));
+    draw_vector_icon(
+        gpu,
+        VectorIcon::Plus,
+        Rect::new(add_r.x + 8.0, add_r.center_y() - 6.5, 13.0, 13.0),
+        Color::TEXT_PRIMARY.with_alpha(a),
+    );
+    gpu.draw_text(
+        "Añadir archivo",
+        Rect::new(add_r.x + 24.0, add_r.y, add_r.w - 30.0, add_r.h),
+        10.5,
+        Color::TEXT_PRIMARY.with_alpha(a),
+        FontKind::BodyMedium,
+        TextAlign::Left,
+    );
+    view.hit_map.push(add_r, ZenithAction::ShelfAddFiles);
+
+    if !snap.shelf_items.is_empty() {
+        let clr_r = Rect::new(body.right() - 74.0, body.y, 74.0, 26.0);
+        gpu.fill_rounded_rect(clr_r, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.06 * a));
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Trash,
+            Rect::new(clr_r.x + 8.0, clr_r.center_y() - 6.0, 12.0, 12.0),
+            Color::TEXT_MUTED.with_alpha(a),
+        );
+        gpu.draw_text(
+            "Vaciar",
+            Rect::new(clr_r.x + 23.0, clr_r.y, clr_r.w - 28.0, clr_r.h),
+            10.5,
+            Color::TEXT_SECONDARY.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Left,
+        );
+        view.hit_map.push(clr_r, ZenithAction::ShelfClear);
+    }
+
+    let list_top = body.y + 34.0;
+    gpu.draw_hairline_h(body.x, body.right(), list_top);
+
+    if snap.shelf_items.is_empty() {
+        let drop_zone = Rect::new(body.x, list_top + 16.0, body.w, body.bottom() - list_top - 24.0);
+        gpu.stroke_rounded_rect(
+            drop_zone,
+            14.0,
+            Color::rgba(1.0, 1.0, 1.0, 0.14 * a),
+            1.2,
+        );
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Folder,
+            Rect::new(drop_zone.center_x() - 14.0, drop_zone.center_y() - 28.0, 28.0, 28.0),
+            Color::TEXT_MUTED.with_alpha(0.7 * a),
+        );
+        gpu.draw_text(
+            "Arrastra archivos aquí o pulsa «Añadir archivo»",
+            Rect::new(drop_zone.x, drop_zone.center_y() + 8.0, drop_zone.w, 22.0),
+            11.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Center,
+        );
+        return;
+    }
+
+    let row_h = 40.0;
+    let gap = 4.0;
+    let max_scroll = (snap.shelf_items.len().saturating_sub(4)) as f32 * (row_h + gap);
+    view.shelf_scroll = view.shelf_scroll.clamp(0.0, max_scroll);
+    let skip = (view.shelf_scroll / (row_h + gap)).floor() as usize;
+
+    let mut ry = list_top + 8.0;
+    for (idx, item) in snap.shelf_items.iter().enumerate().skip(skip) {
+        if ry + row_h > body.bottom() {
+            break;
+        }
+        let rr = Rect::new(body.x, ry, body.w, row_h);
+        gpu.fill_rounded_rect(rr, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.04 * a));
+
+        let icon_r = Rect::new(rr.x + 8.0, rr.center_y() - 11.0, 22.0, 22.0);
+        let drawn = item
+            .icon_key
+            .as_deref()
+            .and_then(icons::get_cached_icon)
+            .map(|bmp| {
+                let k = item.icon_key.as_deref().unwrap_or_default();
+                gpu.draw_bgra_bitmap(k, &bmp, icon_r, a);
+            })
+            .is_some();
+        if !drawn {
+            draw_vector_icon(gpu, VectorIcon::Folder, icon_r.inset(2.0), Color::TEXT_SECONDARY.with_alpha(a));
+        }
+
+        let open_r = Rect::new(rr.x, rr.y, rr.w - 84.0, rr.h);
+        gpu.draw_text(
+            &item.name,
+            Rect::new(icon_r.right() + 10.0, rr.y + 3.0, open_r.w - 48.0, 18.0),
+            11.5,
+            if item.exists {
+                Color::TEXT_PRIMARY.with_alpha(0.95 * a)
+            } else {
+                Color::DANGER.with_alpha(a)
+            },
+            FontKind::BodyMedium,
+            TextAlign::Left,
+        );
+        let sub = if !item.exists {
+            "No encontrado".to_string()
+        } else if item.is_dir {
+            format!("Carpeta · {} elementos", item.child_count.unwrap_or(0))
+        } else if let Some(ref snip) = item.text_snippet {
+            snip.clone()
+        } else {
+            horizon_core::shelf::format_file_size(item.size_bytes)
+        };
+        gpu.draw_text(
+            &sub,
+            Rect::new(icon_r.right() + 10.0, rr.y + 20.0, open_r.w - 48.0, 15.0),
+            10.0,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Left,
+        );
+        view.hit_map.push(open_r, ZenithAction::ShelfOpen(idx));
+
+        // Action icons: Copy path | Reveal in Explorer | Remove
+        let copy_r = Rect::new(rr.right() - 78.0, rr.center_y() - 11.0, 22.0, 22.0);
+        let rev_r = Rect::new(rr.right() - 52.0, rr.center_y() - 11.0, 22.0, 22.0);
+        let del_r = Rect::new(rr.right() - 26.0, rr.center_y() - 11.0, 22.0, 22.0);
+        draw_vector_icon(gpu, VectorIcon::Copy, copy_r.inset(4.5), Color::TEXT_MUTED.with_alpha(a));
+        draw_vector_icon(gpu, VectorIcon::ExternalLink, rev_r.inset(4.5), Color::TEXT_MUTED.with_alpha(a));
+        draw_vector_icon(gpu, VectorIcon::Trash, del_r.inset(4.5), Color::DANGER.with_alpha(0.8 * a));
+        view.hit_map.push(copy_r, ZenithAction::ShelfCopyPath(idx));
+        view.hit_map.push(rev_r, ZenithAction::ShelfReveal(idx));
+        view.hit_map.push(del_r, ZenithAction::ShelfRemove(idx));
+
+        ry += row_h + gap;
+    }
+}

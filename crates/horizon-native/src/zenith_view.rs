@@ -1,6 +1,7 @@
 use crate::state::AppSnapshot;
 use crate::zenith_tabs::{
-    render_clock_tab, render_music_tab, render_system_tab, render_timers_tab, timer_compact_label,
+    render_clock_tab, render_music_tab, render_notifications_tab, render_shelf_tab,
+    render_system_tab, render_timers_tab, timer_compact_label,
 };
 use chrono::{Local, Timelike};
 use horizon_core::icons;
@@ -28,6 +29,8 @@ pub enum ZenithTab {
     Music,
     Timers,
     System,
+    Notifications,
+    Shelf,
 }
 
 impl ZenithTab {
@@ -37,6 +40,8 @@ impl ZenithTab {
             Self::Music => VectorIcon::Music,
             Self::Timers => VectorIcon::Timer,
             Self::System => VectorIcon::Cpu,
+            Self::Notifications => VectorIcon::Bell,
+            Self::Shelf => VectorIcon::Folder,
         }
     }
 }
@@ -58,6 +63,19 @@ pub enum ZenithAction {
     StopwatchToggle,
     StopwatchLap,
     StopwatchReset,
+    ToggleDnd,
+    RefreshNotifications,
+    ClickNotification(usize),
+    ShelfAddFiles,
+    ShelfClear,
+    ShelfOpen(usize),
+    ShelfReveal(usize),
+    ShelfCopyPath(usize),
+    ShelfRemove(usize),
+    CallToggleMic,
+    CallToggleDeafen,
+    CallFocus,
+    DismissBanner,
 }
 
 pub struct ZenithView {
@@ -79,6 +97,8 @@ pub struct ZenithView {
     pub last_pill_rect: Rect,
     pub last_scrubber_rect: Option<Rect>,
     pub dragging_scrubber: bool,
+    pub notif_scroll: f32,
+    pub shelf_scroll: f32,
     last_hover_at: Option<Instant>,
     was_hidden: bool,
 }
@@ -105,6 +125,8 @@ impl ZenithView {
             last_pill_rect: Rect::new((ZENITH_WIN_W - 240.0) * 0.5, 8.0, 240.0, 36.0),
             last_scrubber_rect: None,
             dragging_scrubber: false,
+            notif_scroll: 0.0,
+            shelf_scroll: 0.0,
             last_hover_at: None,
             was_hidden: false,
         }
@@ -145,7 +167,7 @@ impl ZenithView {
 
     fn visible_tabs(snap: &AppSnapshot) -> Vec<ZenithTab> {
         let ew = &snap.config.enabled_widgets;
-        let mut tabs = Vec::with_capacity(4);
+        let mut tabs = Vec::with_capacity(6);
         if ew.clock {
             tabs.push(ZenithTab::Clock);
         }
@@ -157,6 +179,12 @@ impl ZenithView {
         }
         if ew.system {
             tabs.push(ZenithTab::System);
+        }
+        if ew.notifications {
+            tabs.push(ZenithTab::Notifications);
+        }
+        if ew.shelf {
+            tabs.push(ZenithTab::Shelf);
         }
         if tabs.is_empty() {
             tabs.push(ZenithTab::Clock);
@@ -211,8 +239,14 @@ impl ZenithView {
         self.hover_breath.set_target(if pill_hovered { 8.0 } else { 0.0 });
         self.hover_breath.step(dt);
 
+        let has_live_banner = snap.live_banner.is_some();
+        let has_call_hud = (snap.config.show_call_hud && snap.call_state.active)
+            || (snap.config.show_discord_call_hud && snap.discord_voice.channel_name.is_some())
+            || snap.incoming_call.is_some();
         let has_timer_pill = timer_compact_label(snap).is_some();
-        let auto_compact_w = if has_timer_pill {
+        let auto_compact_w = if has_live_banner || has_call_hud {
+            428.0
+        } else if has_timer_pill {
             280.0
         } else if snap.media.has_session {
             if snap.config.hud_lyrics && !snap.lyrics.lines.is_empty() && snap.media.is_playing {
@@ -223,7 +257,7 @@ impl ZenithView {
         } else {
             238.0
         };
-        let compact_w = if snap.config.pill_size_mode == "manual" {
+        let compact_w = if snap.config.pill_size_mode == "manual" && !has_live_banner && !has_call_hud {
             snap.config.pill_manual_width.clamp(220.0, 520.0)
         } else {
             auto_compact_w
@@ -234,7 +268,13 @@ impl ZenithView {
         } else {
             compact_w + self.hover_breath.value
         };
-        let target_h = if self.expanded { EXPANDED_H } else { 36.0 };
+        let target_h = if self.expanded {
+            EXPANDED_H
+        } else if has_live_banner || snap.incoming_call.is_some() {
+            54.0
+        } else {
+            36.0
+        };
         let target_y = if hidden { -58.0 } else { 8.0 };
 
         self.width.set_target(target_w);
@@ -401,12 +441,154 @@ impl ZenithView {
             hhmm.clone()
         };
 
-        // Compact Dynamic Island pill
+        // Compact Dynamic Island pill (priority: Incoming Call -> Live Banner -> Active Call/Discord -> Timer -> Media -> Clock)
         if self.height.value < 105.0 {
-            let compact_a = (1.0 - (self.height.value - 36.0) / 56.0).clamp(0.0, 1.0);
+            let compact_a = (1.0 - (self.height.value - 54.0).max(0.0) / 50.0).clamp(0.0, 1.0);
             gpu.push_clip(pill.inset(2.0));
 
-            if let Some((t_text, t_frac, finished)) = timer_compact_label(snap) {
+            if let Some(ref ic) = snap.incoming_call {
+                let av_r = Rect::new(pill.x + 11.0, pill.center_y() - 16.0, 32.0, 32.0);
+                let drawn = ic
+                    .avatar_key
+                    .as_deref()
+                    .and_then(icons::get_cached_icon)
+                    .map(|bmp| {
+                        gpu.draw_bgra_bitmap_rounded(
+                            ic.avatar_key.as_deref().unwrap_or_default(),
+                            &bmp,
+                            av_r,
+                            16.0,
+                            compact_a,
+                        );
+                    })
+                    .is_some();
+                if !drawn {
+                    gpu.fill_circle(av_r.center_x(), av_r.center_y(), 16.0, Color::OK.with_alpha(0.24 * compact_a));
+                    draw_vector_icon(
+                        gpu,
+                        if ic.is_video { VectorIcon::Video } else { VectorIcon::PhoneCall },
+                        av_r.inset(8.0),
+                        Color::OK.with_alpha(compact_a),
+                    );
+                }
+                gpu.draw_text(
+                    &ic.caller,
+                    Rect::new(av_r.right() + 10.0, pill.y + 8.0, pill.w - 134.0, 19.0),
+                    12.5,
+                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    FontKind::BodySemiBold,
+                    TextAlign::Left,
+                );
+                gpu.draw_text(
+                    &format!("{} · {}", ic.app, ic.subtitle),
+                    Rect::new(av_r.right() + 10.0, pill.y + 27.0, pill.w - 134.0, 16.0),
+                    10.5,
+                    Color::TEXT_SECONDARY.with_alpha(compact_a),
+                    FontKind::Body,
+                    TextAlign::Left,
+                );
+                let focus_r = Rect::new(pill.right() - 78.0, pill.center_y() - 14.0, 62.0, 28.0);
+                gpu.fill_rounded_rect(focus_r, 14.0, Color::OK.with_alpha(0.88 * compact_a));
+                gpu.draw_text("Ver", focus_r, 11.0, Color::GLASS_BASE.with_alpha(compact_a), FontKind::BodySemiBold, TextAlign::Center);
+                self.hit_map.push(focus_r, ZenithAction::CallFocus);
+            } else if let Some(ref banner) = snap.live_banner {
+                let n = &banner.notif;
+                let av_r = Rect::new(pill.x + 11.0, pill.center_y() - 16.0, 32.0, 32.0);
+                let drawn = n
+                    .avatar_key
+                    .as_deref()
+                    .and_then(icons::get_cached_icon)
+                    .map(|bmp| {
+                        gpu.draw_bgra_bitmap_rounded(
+                            n.avatar_key.as_deref().unwrap_or_default(),
+                            &bmp,
+                            av_r,
+                            10.0,
+                            compact_a,
+                        );
+                    })
+                    .is_some();
+                if !drawn {
+                    gpu.fill_rounded_rect(av_r, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * compact_a));
+                    draw_vector_icon(gpu, VectorIcon::Bell, av_r.inset(8.0), Color::TEXT_PRIMARY.with_alpha(compact_a));
+                }
+                gpu.draw_text(
+                    &format!("{} · {}", n.title, n.app),
+                    Rect::new(av_r.right() + 10.0, pill.y + 8.0, pill.w - 94.0, 19.0),
+                    12.0,
+                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    FontKind::BodySemiBold,
+                    TextAlign::Left,
+                );
+                gpu.draw_text(
+                    &n.body,
+                    Rect::new(av_r.right() + 10.0, pill.y + 27.0, pill.w - 94.0, 16.0),
+                    10.5,
+                    Color::TEXT_SECONDARY.with_alpha(compact_a),
+                    FontKind::Body,
+                    TextAlign::Left,
+                );
+                let dis_r = Rect::new(pill.right() - 34.0, pill.center_y() - 12.0, 24.0, 24.0);
+                draw_vector_icon(gpu, VectorIcon::Close, dis_r.inset(5.0), Color::TEXT_MUTED.with_alpha(compact_a));
+                self.hit_map.push(dis_r, ZenithAction::DismissBanner);
+            } else if (snap.config.show_discord_call_hud && snap.discord_voice.channel_name.is_some())
+                || (snap.config.show_call_hud && snap.call_state.active)
+            {
+                let in_discord =
+                    snap.config.show_discord_call_hud && snap.discord_voice.channel_name.is_some();
+                let label = if in_discord {
+                    snap.discord_voice
+                        .channel_name
+                        .clone()
+                        .unwrap_or_else(|| "Discord".into())
+                } else {
+                    snap.call_state.app.clone()
+                };
+                let mic_muted = if in_discord {
+                    snap.discord_voice.self_mute
+                } else {
+                    snap.call_state.mic_muted
+                };
+                let deafened = if in_discord {
+                    snap.discord_voice.self_deaf
+                } else {
+                    snap.call_state.speaker_muted
+                };
+                gpu.fill_circle(pill.x + 16.0, pill.center_y(), 4.0, Color::OK.with_alpha(compact_a));
+                gpu.draw_text(
+                    &label,
+                    Rect::new(pill.x + 28.0, pill.y, pill.w - 170.0, pill.h),
+                    12.0,
+                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    FontKind::BodyMedium,
+                    TextAlign::Left,
+                );
+                let mic_r = Rect::new(pill.right() - 134.0, pill.center_y() - 12.0, 24.0, 24.0);
+                let deaf_r = Rect::new(pill.right() - 106.0, pill.center_y() - 12.0, 24.0, 24.0);
+                draw_vector_icon(
+                    gpu,
+                    if mic_muted { VectorIcon::MicOff } else { VectorIcon::Mic },
+                    mic_r.inset(4.5),
+                    if mic_muted { Color::DANGER.with_alpha(compact_a) } else { Color::TEXT_PRIMARY.with_alpha(compact_a) },
+                );
+                draw_vector_icon(
+                    gpu,
+                    if deafened { VectorIcon::HeadphoneOff } else { VectorIcon::Headphones },
+                    deaf_r.inset(4.5),
+                    if deafened { Color::DANGER.with_alpha(compact_a) } else { Color::TEXT_PRIMARY.with_alpha(compact_a) },
+                );
+                self.hit_map.push(mic_r, ZenithAction::CallToggleMic);
+                self.hit_map.push(deaf_r, ZenithAction::CallToggleDeafen);
+                gpu.draw_hairline_v(pill.right() - 78.0, pill.y + 10.0, pill.bottom() - 10.0);
+                gpu.draw_text(
+                    &compact_time,
+                    Rect::new(pill.right() - 72.0, pill.y, 58.0, pill.h),
+                    11.5,
+                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    FontKind::Mono,
+                    TextAlign::Right,
+                );
+            } else if let Some((t_text, t_frac, finished)) = timer_compact_label(snap) {
                 draw_vector_icon(
                     gpu,
                     VectorIcon::Timer,
@@ -623,6 +805,8 @@ impl ZenithView {
             ZenithTab::Music => render_music_tab(self, gpu, snap, body, a),
             ZenithTab::Timers => render_timers_tab(self, gpu, snap, body, a),
             ZenithTab::System => render_system_tab(self, gpu, snap, body, a),
+            ZenithTab::Notifications => render_notifications_tab(self, gpu, snap, body, a),
+            ZenithTab::Shelf => render_shelf_tab(self, gpu, snap, body, a),
         }
 
         gpu.pop_clip();
