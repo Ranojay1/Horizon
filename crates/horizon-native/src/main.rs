@@ -59,7 +59,7 @@ fn run_windows_app() -> Result<(), String> {
     use horizon_core::system_stats::{get_system_stats, get_weather};
     use horizon_core::taskbar;
     use horizon_core::timers::{
-        TimerMode, consume_external_timer_command, now_epoch_ms, play_timer_alert_sound,
+        consume_external_timer_command, now_epoch_ms, play_timer_alert_sound,
     };
     use horizon_core::watchdog;
     use horizon_core::windows_mgr::{
@@ -820,6 +820,8 @@ fn run_windows_app() -> Result<(), String> {
                     _ => {}
                 },
                 WindowEvent::DisplayChanged | WindowEvent::DpiChanged(_) => {
+                    zenith_win.refresh_dpi();
+                    harbor_win.refresh_dpi();
                     let (nmx, nmy, nmw, nmh) = primary_monitor_rect();
                     let zs = zenith_win.dpi_scale;
                     let zw = (ZENITH_WIN_W * zs) as u32;
@@ -1198,12 +1200,6 @@ fn run_windows_app() -> Result<(), String> {
                             zenith_view.chat_focused = false;
                             zenith_win.set_activatable(false);
                         }
-                        WindowEvent::MouseWheel(delta)
-                            if zenith_view.expanded
-                                && zenith_view.tab == zenith_view::ZenithTab::Chat =>
-                        {
-                            zenith_view.chat_scroll = (zenith_view.chat_scroll - delta * 28.0).max(0.0);
-                        }
                         WindowEvent::DropFiles(paths) => {
                             if let Ok(items) = add_shelf_paths(&paths)
                                 && let Ok(mut g) = shared_snap.lock()
@@ -1215,29 +1211,17 @@ fn run_windows_app() -> Result<(), String> {
                             zenith_view.tab = zenith_view::ZenithTab::Shelf;
                             zenith_gen.fetch_add(1, Ordering::Release);
                         }
-                        WindowEvent::MouseWheel(delta)
-                            if zenith_view.expanded
-                                && zenith_view.tab == zenith_view::ZenithTab::Notifications =>
-                        {
-                            zenith_view.notif_scroll = (zenith_view.notif_scroll - delta * 28.0).max(0.0);
-                        }
-                        WindowEvent::MouseWheel(delta)
-                            if zenith_view.expanded
-                                && zenith_view.tab == zenith_view::ZenithTab::Shelf =>
-                        {
-                            zenith_view.shelf_scroll = (zenith_view.shelf_scroll - delta * 28.0).max(0.0);
-                        }
-                        WindowEvent::MouseWheel(delta)
-                            if zenith_view.expanded
-                                && zenith_view.tab == zenith_view::ZenithTab::Timers
-                                && snap.timer.mode == TimerMode::Countdown =>
-                        {
-                            let step = if delta > 0.0 { 1 } else { -1 };
-                            if let Ok(mut g) = shared_snap.lock() {
-                                g.timer.adjust_unit('m', step);
-                                snap.timer = g.timer.clone();
+                        WindowEvent::MouseWheel(delta) => {
+                            if zenith_view.handle_wheel(
+                                delta,
+                                &snap,
+                                zenith_win.cursor_pos_logical(),
+                            ) {
+                                if !zenith_view.chat_focused {
+                                    zenith_win.set_activatable(false);
+                                }
+                                zenith_gen.fetch_add(1, Ordering::Release);
                             }
-                            zenith_gen.fetch_add(1, Ordering::Release);
                         }
                         _ => {}
                     }
@@ -1822,25 +1806,20 @@ fn run_windows_app() -> Result<(), String> {
             zenith_gen.fetch_add(1, Ordering::Release);
         }
 
-        // Dynamic click-through strictly bounded to drawn glass surfaces & edge peek strips
-        // Also disable click-through when dragging files over Zenith Shelf area so WM_DROPFILES fires
-        let lbutton_down_early = is_left_mouse_down();
+        // Strict dynamic click-through using real OS WS_EX_LAYERED | WS_EX_TRANSPARENT.
+        // Never include peek strips or drag boxes here: GetCursorPos() still reveals hidden bars
+        // inside tick() without stealing clicks from browser tabs or maximized app edges.
         let z_cursor = zenith_win.cursor_pos_logical();
-        let z_drag_hover = lbutton_down_early
-            && z_cursor
-                .map(|p| p.y >= 0.0 && p.y <= 90.0 && p.x >= 80.0 && p.x <= ZENITH_WIN_W - 80.0)
-                .unwrap_or(false);
         let z_peek = zenith_view.wants_peek(&snap, z_cursor);
-        let z_interactive =
-            z_cursor.map(|p| zenith_view.has_hit(p)).unwrap_or(false) || z_peek || z_drag_hover;
+        let z_interactive = zenith_view.dragging_scrubber
+            || z_cursor.map(|p| zenith_view.has_hit(p)).unwrap_or(false);
         zenith_win.set_click_through(!z_interactive);
 
         let h_cursor = harbor_win.cursor_pos_logical();
         let h_peek = harbor_view.wants_peek(&snap, h_cursor);
         let h_interactive = harbor_view.dragging_master
             || harbor_view.dragging_pid.is_some()
-            || h_cursor.map(|p| harbor_view.has_hit(p)).unwrap_or(false)
-            || h_peek;
+            || h_cursor.map(|p| harbor_view.has_hit(p)).unwrap_or(false);
         harbor_win.set_click_through(!h_interactive);
 
         // Close Audio/Launcher/Settings panel or context menu cleanly when clicking outside its glass bounds
@@ -1891,6 +1870,12 @@ fn run_windows_app() -> Result<(), String> {
 
         let z_now_hidden = zenith_view.is_fully_hidden();
         let h_now_hidden = harbor_view.is_fully_hidden();
+        if z_was_hidden && !z_now_hidden {
+            zenith_win.reinforce_topmost();
+        }
+        if h_was_hidden && !h_now_hidden {
+            harbor_win.reinforce_topmost();
+        }
 
         let z_cursor_moved = z_cursor != last_z_cursor;
         let h_cursor_moved = h_cursor != last_h_cursor;
@@ -1958,8 +1943,14 @@ fn run_windows_app() -> Result<(), String> {
             Ordering::Relaxed,
         );
 
+        let cursor_near_z = z_cursor
+            .map(|p| p.x >= 0.0 && p.x <= ZENITH_WIN_W && p.y >= 0.0 && p.y <= ZENITH_WIN_H)
+            .unwrap_or(false);
+        let cursor_near_h = h_cursor
+            .map(|p| p.x >= 0.0 && p.x <= HARBOR_WIN_W && p.y >= 0.0 && p.y <= HARBOR_WIN_H)
+            .unwrap_or(false);
         let any_anim = z_anim || h_anim;
-        let sleep_ms = if any_anim {
+        let sleep_ms = if any_anim || cursor_near_z || cursor_near_h {
             8
         } else if z_now_hidden && h_now_hidden {
             50

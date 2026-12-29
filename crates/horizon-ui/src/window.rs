@@ -16,13 +16,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetCursorPos,
-    GetWindowLongW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+    GetWindowLongW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -245,8 +245,7 @@ impl OverlayWindow {
             let ex_style = WS_EX_NOREDIRECTIONBITMAP
                 | WS_EX_TOOLWINDOW
                 | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT;
+                | WS_EX_NOACTIVATE;
             let hwnd = CreateWindowExW(
                 ex_style,
                 PCWSTR(class_w.as_ptr()),
@@ -267,14 +266,16 @@ impl OverlayWindow {
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
 
-            Ok(Self {
+            let mut win = Self {
                 hwnd,
                 width_px,
                 height_px,
                 dpi_scale: scale,
-                click_through: true,
+                click_through: false,
                 activatable: false,
-            })
+            };
+            win.set_click_through(true);
+            Ok(win)
         }
     }
 
@@ -310,28 +311,56 @@ impl OverlayWindow {
         }
     }
 
-    pub fn set_click_through(&mut self, enable: bool) {
-        if self.click_through == enable {
-            return;
-        }
-        self.click_through = enable;
+    pub fn refresh_dpi(&mut self) {
         unsafe {
-            let mut ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            if enable {
-                ex |= WS_EX_TRANSPARENT.0;
-            } else {
-                ex &= !WS_EX_TRANSPARENT.0;
+            let dpi = GetDpiForWindow(self.hwnd);
+            if dpi != 0 {
+                self.dpi_scale = dpi as f32 / 96.0;
             }
-            let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex as i32);
+        }
+    }
+
+    pub fn reinforce_topmost(&self) {
+        unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                HWND::default(),
+                HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    /// Synchronizes Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT` click-through against the real OS
+    /// `GWL_EXSTYLE` (never calling `SetLayeredWindowAttributes` so DirectComposition premultiplied
+    /// alpha remains intact). In Win32, `WS_EX_TRANSPARENT` alone does NOT pass clicks through to
+    /// other processes — `WS_EX_LAYERED` is required alongside it.
+    pub fn set_click_through(&mut self, enable: bool) {
+        self.click_through = enable;
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let desired = if enable {
+                (ex | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0)
+                    & !WS_EX_APPWINDOW.0
+            } else {
+                ((ex & !(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)) | WS_EX_TOOLWINDOW.0)
+                    & !WS_EX_APPWINDOW.0
+            };
+            if desired != ex {
+                let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, desired as i32);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 

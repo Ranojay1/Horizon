@@ -110,6 +110,7 @@ pub struct ZenithView {
     pub chat_scroll: f32,
     pub chat_input: String,
     pub chat_focused: bool,
+    wheel_accum: f32,
     last_hover_at: Option<Instant>,
     was_hidden: bool,
 }
@@ -141,6 +142,7 @@ impl ZenithView {
             chat_scroll: 0.0,
             chat_input: String::new(),
             chat_focused: false,
+            wheel_accum: 0.0,
             last_hover_at: None,
             was_hidden: false,
         }
@@ -157,11 +159,60 @@ impl ZenithView {
         cursor
             .map(|p| {
                 p.y >= -2.0
-                    && p.y <= 10.0
-                    && p.x >= ZENITH_WIN_W * 0.20
-                    && p.x <= ZENITH_WIN_W * 0.80
+                    && p.y <= 8.0
+                    && p.x >= ZENITH_WIN_W * 0.28
+                    && p.x <= ZENITH_WIN_W * 0.72
             })
             .unwrap_or(false)
+    }
+
+    pub fn step_tab(&mut self, snap: &AppSnapshot, dir: isize) {
+        let tabs = Self::visible_tabs(snap);
+        if tabs.len() <= 1 {
+            return;
+        }
+        let cur = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
+        let next = (cur + dir).rem_euclid(tabs.len() as isize) as usize;
+        if tabs[next] != self.tab {
+            self.tab = tabs[next];
+            self.chat_focused = false;
+        }
+    }
+
+    pub fn handle_wheel(&mut self, delta: f32, snap: &AppSnapshot, cursor: Option<Point>) -> bool {
+        if !self.expanded {
+            return false;
+        }
+        let in_header = cursor
+            .map(|p| p.y <= self.last_pill_rect.y + 56.0)
+            .unwrap_or(false);
+
+        if !in_header {
+            match self.tab {
+                ZenithTab::Notifications if snap.notifications.len() > 4 => {
+                    self.notif_scroll = (self.notif_scroll - delta * 28.0).max(0.0);
+                    return true;
+                }
+                ZenithTab::Shelf if snap.shelf_items.len() > 4 => {
+                    self.shelf_scroll = (self.shelf_scroll - delta * 28.0).max(0.0);
+                    return true;
+                }
+                ZenithTab::Chat if snap.agy.messages.len() > 3 => {
+                    self.chat_scroll = (self.chat_scroll - delta * 28.0).max(0.0);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        self.wheel_accum += delta;
+        if self.wheel_accum.abs() >= 0.8 {
+            let dir = if self.wheel_accum < 0.0 { 1 } else { -1 };
+            self.wheel_accum = 0.0;
+            self.step_tab(snap, dir);
+            return true;
+        }
+        false
     }
 
     pub fn is_animating(&self, snap: &AppSnapshot) -> bool {

@@ -218,12 +218,13 @@ impl HarborView {
         if snap.config.auto_hide_fullscreen && snap.harbor_hide_mode == HideMode::Fullscreen {
             return false;
         }
+        let half_w = self.last_dock_w * 0.5 + 24.0;
+        let cx = HARBOR_WIN_W * 0.5;
         cursor
             .map(|p| {
                 p.y >= HARBOR_WIN_H - 8.0
                     && p.y <= HARBOR_WIN_H + 4.0
-                    && p.x >= 0.0
-                    && p.x <= HARBOR_WIN_W
+                    && (p.x - cx).abs() <= half_w
             })
             .unwrap_or(false)
     }
