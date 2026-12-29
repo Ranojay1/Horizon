@@ -8,9 +8,9 @@ description = "Native Direct3D 11 + Direct2D 1.1 + DirectWrite + DirectCompositi
 
 [dependencies]
 taffy.workspace = true
-horizon-core = { path = "../horizon-core" }
 
 [target.'cfg(windows)'.dependencies]
+horizon-core = { path = "../horizon-core" }
 windows-core.workspace = true
 windows = { workspace = true, features = [
     "Foundation_Numerics",

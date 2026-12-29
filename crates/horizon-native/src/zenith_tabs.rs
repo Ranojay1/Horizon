@@ -1235,3 +1235,175 @@ pub fn render_shelf_tab(
         ry += row_h + gap;
     }
 }
+
+pub fn render_chat_tab(
+    view: &mut ZenithView,
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+) {
+    // Top bar: mode badge + New chat
+    let mode_lbl = if snap.config.agy_mode == "deep" {
+        "Modo: Profundo"
+    } else {
+        "Modo: Rápido"
+    };
+    let mode_r = Rect::new(body.x, body.y, 114.0, 24.0);
+    gpu.fill_rounded_rect(mode_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
+    gpu.draw_text(
+        mode_lbl,
+        mode_r,
+        10.0,
+        Color::TEXT_SECONDARY.with_alpha(a),
+        FontKind::Mono,
+        TextAlign::Center,
+    );
+    view.hit_map.push(mode_r, ZenithAction::ChatToggleMode);
+
+    let new_r = Rect::new(body.right() - 88.0, body.y, 88.0, 24.0);
+    gpu.fill_rounded_rect(new_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.07 * a));
+    gpu.draw_text(
+        "Nuevo chat",
+        new_r,
+        10.0,
+        Color::TEXT_SECONDARY.with_alpha(a),
+        FontKind::Body,
+        TextAlign::Center,
+    );
+    view.hit_map.push(new_r, ZenithAction::ChatReset);
+
+    let msgs_top = body.y + 32.0;
+    let input_h = 34.0;
+    let msgs_bottom = body.bottom() - input_h - 8.0;
+    gpu.draw_hairline_h(body.x, body.right(), msgs_top);
+
+    let area = Rect::new(body.x, msgs_top + 6.0, body.w, (msgs_bottom - msgs_top - 10.0).max(20.0));
+    if snap.agy.messages.is_empty() && !snap.agy.streaming {
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Sparkles,
+            Rect::new(area.center_x() - 12.0, area.center_y() - 24.0, 24.0, 24.0),
+            Color::TEXT_MUTED.with_alpha(0.75 * a),
+        );
+        gpu.draw_text(
+            "Pregúntale algo a Antigravity o pide una acción del PC",
+            Rect::new(area.x, area.center_y() + 6.0, area.w, 20.0),
+            11.0,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Center,
+        );
+    } else {
+        gpu.push_clip(area);
+        let mut my = area.y - view.chat_scroll;
+        for (mi, msg) in snap.agy.messages.iter().enumerate() {
+            let is_user = msg.role == "user";
+            let lines = (msg.text.chars().count() / 56).clamp(1, 5) as f32;
+            let bh = 16.0 + lines * 15.0;
+            let bw = if is_user { area.w * 0.78 } else { area.w * 0.92 };
+            let bx = if is_user { area.right() - bw } else { area.x };
+            let bubble = Rect::new(bx, my, bw, bh);
+            if bubble.bottom() >= area.y - 40.0 && bubble.y <= area.bottom() + 20.0 {
+                gpu.fill_rounded_rect(
+                    bubble,
+                    10.0,
+                    if is_user {
+                        Color::from_rgb_f32(snap.accent.rgb, 0.25 * a)
+                    } else if msg.role == "error" {
+                        Color::DANGER.with_alpha(0.20 * a)
+                    } else {
+                        Color::rgba(1.0, 1.0, 1.0, 0.06 * a)
+                    },
+                );
+                gpu.draw_text_wrapped(
+                    &msg.text,
+                    bubble.inset(8.0),
+                    11.0,
+                    Color::TEXT_PRIMARY.with_alpha(0.95 * a),
+                    FontKind::Body,
+                    TextAlign::Left,
+                );
+            }
+            my += bh + 6.0;
+            for (ai, act) in msg.actions.iter().enumerate() {
+                let ar = Rect::new(area.x, my, 190.0, 22.0);
+                gpu.fill_rounded_rect(
+                    ar,
+                    8.0,
+                    if act.executed {
+                        Color::OK.with_alpha(0.22 * a)
+                    } else {
+                        Color::from_rgb_f32(snap.accent.rgb, 0.30 * a)
+                    },
+                );
+                let lbl = if act.executed {
+                    format!("✓ {}", act.label)
+                } else {
+                    format!("Ejecutar: {}", act.label)
+                };
+                gpu.draw_text(&lbl, ar, 9.8, Color::TEXT_PRIMARY.with_alpha(a), FontKind::BodyMedium, TextAlign::Center);
+                if !act.executed {
+                    view.hit_map.push(ar, ZenithAction::ChatRunAction(mi, ai));
+                }
+                my += 26.0;
+            }
+        }
+        if snap.agy.streaming {
+            let st_txt = if !snap.agy.partial_text.is_empty() {
+                snap.agy.partial_text.as_str()
+            } else {
+                snap.agy.status.as_deref().unwrap_or("Pensando…")
+            };
+            let br = Rect::new(area.x, my, area.w * 0.92, 44.0);
+            gpu.fill_rounded_rect(br, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.05 * a));
+            gpu.draw_text_wrapped(
+                st_txt,
+                br.inset(8.0),
+                11.0,
+                Color::TEXT_SECONDARY.with_alpha(a),
+                FontKind::Body,
+                TextAlign::Left,
+            );
+        }
+        gpu.pop_clip();
+    }
+
+    // Input bar
+    let input_r = Rect::new(body.x, body.bottom() - input_h, body.w - 38.0, input_h);
+    gpu.fill_rounded_rect(
+        input_r,
+        12.0,
+        Color::rgba(1.0, 1.0, 1.0, if view.chat_focused { 0.12 * a } else { 0.07 * a }),
+    );
+    let shown = if view.chat_input.is_empty() {
+        "Escribe a Antigravity…".to_string()
+    } else if view.chat_focused {
+        format!("{}│", view.chat_input)
+    } else {
+        view.chat_input.clone()
+    };
+    gpu.draw_text(
+        &shown,
+        Rect::new(input_r.x + 12.0, input_r.y, input_r.w - 20.0, input_r.h),
+        11.5,
+        if view.chat_input.is_empty() {
+            Color::TEXT_MUTED.with_alpha(a)
+        } else {
+            Color::TEXT_PRIMARY.with_alpha(a)
+        },
+        FontKind::Body,
+        TextAlign::Left,
+    );
+    view.hit_map.push(input_r, ZenithAction::ChatFocusInput);
+
+    let send_r = Rect::new(body.right() - 32.0, body.bottom() - input_h + 1.0, 32.0, 32.0);
+    gpu.fill_circle(
+        send_r.center_x(),
+        send_r.center_y(),
+        16.0,
+        Color::from_rgb_f32(snap.accent.rgb, 0.88 * a),
+    );
+    draw_vector_icon(gpu, VectorIcon::Send, send_r.inset(8.0), Color::TEXT_PRIMARY.with_alpha(a));
+    view.hit_map.push(send_r, ZenithAction::ChatSend);
+}

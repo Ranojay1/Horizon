@@ -787,3 +787,31 @@ pub fn toggle_show_desktop() {
     #[cfg(windows)]
     win_impl::send_win_d();
 }
+
+pub fn minimize_window(hwnd_val: isize) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+        let _ = ShowWindow(HWND(hwnd_val as *mut core::ffi::c_void), SW_MINIMIZE);
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd_val;
+}
+
+pub fn open_file_location(path: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("shell:") {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", trimmed))
+                .creation_flags(DETACHED)
+                .spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}

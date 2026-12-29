@@ -1,6 +1,7 @@
+use crate::harbor_panels::{SettingsAction, SettingsField, SettingsTab, render_audio, render_launcher, render_phone_link, render_settings};
 use crate::state::AppSnapshot;
 use horizon_core::icons;
-use horizon_core::launcher::{SearchEntry, SearchEntryKind, build_search_results};
+use horizon_core::launcher::{SearchEntry, build_search_results};
 use horizon_core::windows_mgr::HideMode;
 use horizon_ui::color::{Color, nested_radius};
 use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
@@ -14,40 +15,76 @@ use std::time::{Duration, Instant};
 pub const HARBOR_WIN_W: f32 = 1040.0;
 pub const HARBOR_WIN_H: f32 = 520.0;
 
-const LAUNCHER_ROW_H: f32 = 38.0;
-const LAUNCHER_ROW_GAP: f32 = 2.0;
+pub const LAUNCHER_ROW_H: f32 = 38.0;
+pub const LAUNCHER_ROW_GAP: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarborPanel {
     None,
     Launcher,
     Audio,
+    PhoneLink,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextAction {
+    Focus(isize),
+    Minimize(isize),
+    Close(isize),
+    ForceKill(u32),
+    LaunchAdmin(String),
+    OpenLocation(String),
+    TogglePin(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub hwnd: Option<isize>,
+    pub pid: Option<u32>,
+    pub path: String,
+    pub is_pinned: bool,
+    pub label: String,
 }
 
 #[derive(Debug, Clone)]
 pub enum HarborAction {
     DockBg,
     PanelBg,
+    ClosePanel,
     ToggleLauncher,
     ToggleAudio,
+    TogglePhoneLink,
+    ToggleSettings,
+    ToggleDnd,
     ShowDesktop,
     DockWindow(isize),
     DockLaunch { path: String },
     LauncherSelect(usize),
+    LauncherAdmin(usize),
     MasterMute,
     MasterVolume(Rect),
     SessionMute(u32),
     SessionVolume { pid: u32, rect: Rect },
     SetOutputDevice(String),
+    OpenPhoneUri(String),
+    Settings(SettingsAction),
+    Context(ContextAction),
 }
 
-struct DockSlot {
-    key: String,
-    label: String,
-    icon_key: String,
-    is_open: bool,
-    is_focused: bool,
-    action: HarborAction,
+pub struct DockSlot {
+    pub key: String,
+    pub label: String,
+    pub icon_key: String,
+    pub is_open: bool,
+    pub is_focused: bool,
+    pub hwnd: Option<isize>,
+    pub pid: Option<u32>,
+    pub path: String,
+    pub is_pinned: bool,
+    pub action: HarborAction,
 }
 
 struct SlotAnim {
@@ -72,6 +109,15 @@ impl SlotAnim {
     }
 }
 
+struct SlotHit {
+    rect: Rect,
+    hwnd: Option<isize>,
+    pid: Option<u32>,
+    path: String,
+    is_pinned: bool,
+    label: String,
+}
+
 pub struct HarborView {
     pub panel: HarborPanel,
     pub query: String,
@@ -84,12 +130,20 @@ pub struct HarborView {
     pub hit_map: HitMap<HarborAction>,
     pub dragging_master: bool,
     pub dragging_pid: Option<u32>,
-    last_master_slider: Option<Rect>,
-    last_session_sliders: Vec<(u32, Rect)>,
-    last_launcher_rows: Vec<Rect>,
+    pub last_master_slider: Option<Rect>,
+    pub last_session_sliders: Vec<(u32, Rect)>,
+    pub last_launcher_rows: Vec<Rect>,
     slot_anims: HashMap<String, SlotAnim>,
+    last_slot_hits: Vec<SlotHit>,
     pressed_key: Option<String>,
-    audio_trigger_x: f32,
+    pub audio_trigger_x: f32,
+    pub context_menu: Option<ContextMenuState>,
+    pub settings_tab: SettingsTab,
+    pub active_settings_field: Option<SettingsField>,
+    pub weather_city_input: String,
+    pub calendar_url_input: String,
+    pub discord_client_id_input: String,
+    pub discord_secret_input: String,
     // Chained tooltip state (180ms initial delay, 0ms instant slide between adjacent items)
     tooltip_target_text: Option<(String, f32, f32)>,
     tooltip_active_text: String,
@@ -126,8 +180,16 @@ impl HarborView {
             last_session_sliders: Vec::new(),
             last_launcher_rows: Vec::new(),
             slot_anims: HashMap::new(),
+            last_slot_hits: Vec::new(),
             pressed_key: None,
             audio_trigger_x: HARBOR_WIN_W * 0.5,
+            context_menu: None,
+            settings_tab: SettingsTab::General,
+            active_settings_field: None,
+            weather_city_input: String::new(),
+            calendar_url_input: String::new(),
+            discord_client_id_input: String::new(),
+            discord_secret_input: String::new(),
             tooltip_target_text: None,
             tooltip_active_text: String::new(),
             tooltip_hover_since: None,
@@ -214,9 +276,64 @@ impl HarborView {
         }
     }
 
+    pub fn is_agy_query(&self) -> bool {
+        let q = self.query.trim_start();
+        q.starts_with('?') || q.to_ascii_lowercase().starts_with("agy ")
+    }
+
+    pub fn agy_prompt_from_query(&self) -> Option<String> {
+        let q = self.query.trim();
+        if let Some(rest) = q.strip_prefix('?') {
+            let p = rest.trim();
+            return (!p.is_empty()).then(|| p.to_string());
+        }
+        if q.len() > 4 && q[..4].eq_ignore_ascii_case("agy ") {
+            let p = q[4..].trim();
+            return (!p.is_empty()).then(|| p.to_string());
+        }
+        None
+    }
+
+    pub fn open_settings(&mut self, snap: &AppSnapshot) {
+        self.panel = HarborPanel::Settings;
+        self.context_menu = None;
+        self.weather_city_input = snap.config.weather_city.clone();
+        self.discord_client_id_input = snap.config.discord_client_id.clone();
+        self.active_settings_field = None;
+        self.panel_progress.set_config(SpringConfig::apple_quiet());
+        self.panel_progress.set_target(1.0);
+    }
+
+    pub fn handle_right_up(&mut self, p: Point) -> bool {
+        for sh in &self.last_slot_hits {
+            if sh.rect.contains(p) {
+                self.context_menu = Some(ContextMenuState {
+                    x: p.x.clamp(12.0, HARBOR_WIN_W - 210.0),
+                    y: (p.y - 170.0).max(12.0),
+                    hwnd: sh.hwnd,
+                    pid: sh.pid,
+                    path: sh.path.clone(),
+                    is_pinned: sh.is_pinned,
+                    label: sh.label.clone(),
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn find_slot_pid_at(&self, p: Point) -> Option<u32> {
+        self.last_slot_hits
+            .iter()
+            .find(|sh| sh.rect.contains(p))
+            .and_then(|sh| sh.pid)
+    }
+
     pub fn close_panel(&mut self) {
         self.panel_progress.set_config(SpringConfig::apple_exit());
         self.panel = HarborPanel::None;
+        self.context_menu = None;
+        self.active_settings_field = None;
         self.dragging_master = false;
         self.dragging_pid = None;
     }
@@ -235,6 +352,22 @@ impl HarborView {
     }
 
     pub fn handle_char(&mut self, ch: char, snap: &AppSnapshot) {
+        if self.panel == HarborPanel::Settings {
+            if let Some(field) = self.active_settings_field {
+                let target = match field {
+                    SettingsField::WeatherCity => &mut self.weather_city_input,
+                    SettingsField::CalendarUrl => &mut self.calendar_url_input,
+                    SettingsField::DiscordClientId => &mut self.discord_client_id_input,
+                    SettingsField::DiscordSecret => &mut self.discord_secret_input,
+                };
+                if ch == '\x08' {
+                    target.pop();
+                } else if !ch.is_control() && target.len() < 240 {
+                    target.push(ch);
+                }
+            }
+            return;
+        }
         if self.panel != HarborPanel::Launcher {
             return;
         }
@@ -445,8 +578,10 @@ impl HarborView {
     fn build_dock_slots(&self, snap: &AppSnapshot) -> Vec<DockSlot> {
         let mut slots = Vec::new();
         let mut open_by_id: HashSet<String> = HashSet::new();
+        let mut seen_pin_ids: HashSet<String> = HashSet::new();
 
         for p in snap.pinned.iter() {
+            seen_pin_ids.insert(p.id.to_ascii_lowercase());
             if let Some(w) = snap.windows.iter().find(|w| w.app_id == p.id) {
                 open_by_id.insert(w.app_id.clone());
                 slots.push(DockSlot {
@@ -455,6 +590,10 @@ impl HarborView {
                     icon_key: w.icon_key.clone(),
                     is_open: true,
                     is_focused: w.is_focused,
+                    hwnd: Some(w.hwnd),
+                    pid: Some(w.pid),
+                    path: w.exe_path.clone(),
+                    is_pinned: true,
                     action: HarborAction::DockWindow(w.hwnd),
                 });
             } else {
@@ -464,8 +603,61 @@ impl HarborView {
                     icon_key: p.icon_key.clone(),
                     is_open: false,
                     is_focused: false,
+                    hwnd: None,
+                    pid: None,
+                    path: p.launch_path.clone(),
+                    is_pinned: true,
                     action: HarborAction::DockLaunch {
                         path: p.launch_path.clone(),
+                    },
+                });
+            }
+        }
+
+        // Custom user pins saved via right-click context menu
+        for raw_path in &snap.config.custom_pins {
+            let norm = raw_path.trim().to_ascii_lowercase();
+            if norm.is_empty() || !seen_pin_ids.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(w) = snap
+                .windows
+                .iter()
+                .find(|w| w.app_id == norm || w.exe_path.eq_ignore_ascii_case(raw_path))
+            {
+                open_by_id.insert(w.app_id.clone());
+                slots.push(DockSlot {
+                    key: format!("win:{}", w.hwnd),
+                    label: w.app_name.clone(),
+                    icon_key: w.icon_key.clone(),
+                    is_open: true,
+                    is_focused: w.is_focused,
+                    hwnd: Some(w.hwnd),
+                    pid: Some(w.pid),
+                    path: w.exe_path.clone(),
+                    is_pinned: true,
+                    action: HarborAction::DockWindow(w.hwnd),
+                });
+            } else {
+                let label = std::path::Path::new(raw_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("App")
+                    .to_string();
+                let _ = icons::get_icon_for_path(raw_path);
+                slots.push(DockSlot {
+                    key: format!("cpin:{}", norm),
+                    label,
+                    icon_key: norm,
+                    is_open: false,
+                    is_focused: false,
+                    hwnd: None,
+                    pid: None,
+                    path: raw_path.clone(),
+                    is_pinned: true,
+                    action: HarborAction::DockLaunch {
+                        path: raw_path.clone(),
                     },
                 });
             }
@@ -480,6 +672,10 @@ impl HarborView {
                     icon_key: w.icon_key.clone(),
                     is_open: true,
                     is_focused: w.is_focused,
+                    hwnd: Some(w.hwnd),
+                    pid: Some(w.pid),
+                    path: w.exe_path.clone(),
+                    is_pinned: false,
                     action: HarborAction::DockWindow(w.hwnd),
                 });
             }
@@ -488,7 +684,7 @@ impl HarborView {
         slots
     }
 
-    fn volume_icon(muted: bool, vol: u32) -> VectorIcon {
+    pub fn volume_icon(muted: bool, vol: u32) -> VectorIcon {
         if muted || vol == 0 {
             VectorIcon::VolumeMute
         } else if vol < 45 {
@@ -503,6 +699,7 @@ impl HarborView {
         self.last_master_slider = None;
         self.last_session_sliders.clear();
         self.last_launcher_rows.clear();
+        self.last_slot_hits.clear();
         self.last_panel_rect = None;
         self.tooltip_target_text = None;
 
@@ -511,15 +708,19 @@ impl HarborView {
         let slots = self.build_dock_slots(snap);
         let slot_count = slots.len();
 
-        let base_item = 42.0;
-        let util_count = 3;
+        let (base_item, dock_h) = match snap.config.icon_size.as_str() {
+            "compacto" => (36.0, 48.0),
+            "amplio" => (48.0, 64.0),
+            _ => (42.0, 56.0),
+        };
+        let show_phone = snap.config.show_phone_link && snap.phone_state.available;
+        let util_count = if show_phone { 5 } else { 4 };
         let gap = 6.0;
         let pad_x = 8.0;
-        let dock_h = 56.0;
         let dock_r = 19.0;
         let item_r = nested_radius(dock_r, (dock_h - base_item) * 0.5);
         let sep_w = if slot_count > 0 { 16.0 } else { 0.0 };
-        let status_w = 72.0;
+        let status_w = if snap.config.show_dnd_control { 92.0 } else { 72.0 };
 
         let left_area_w = util_count as f32 * base_item + (util_count - 1) as f32 * gap;
         let max_dock_w = win_w - 24.0;
@@ -546,9 +747,10 @@ impl HarborView {
         self.last_dock_h = dock_h;
 
         // Compute Audio trigger X beforehand so Audio popover stays origin-aware
+        let util_widths = vec![base_item; util_count];
         let left_rects = compute_row_rects(
             Rect::new(dock_rect.x + pad_x, dock_rect.y, left_area_w, dock_rect.h),
-            &[base_item, base_item, base_item],
+            &util_widths,
             base_item,
             gap,
         );
@@ -556,12 +758,14 @@ impl HarborView {
             self.audio_trigger_x = left_rects[1].center_x();
         }
 
-        // Render morphed panel (Launcher centered / Audio origin-aware) above dock
+        // Render morphed panel above dock
         let prog = self.panel_progress.value.clamp(0.0, 1.0);
         if prog > 0.02 && self.panel != HarborPanel::None {
             match self.panel {
-                HarborPanel::Launcher => self.render_launcher(gpu, snap, dock_rect, prog),
-                HarborPanel::Audio => self.render_audio(gpu, snap, dock_rect, prog, cursor),
+                HarborPanel::Launcher => render_launcher(self, gpu, snap, dock_rect, prog),
+                HarborPanel::Audio => render_audio(self, gpu, snap, dock_rect, prog, cursor),
+                HarborPanel::PhoneLink => render_phone_link(self, gpu, snap, dock_rect, prog),
+                HarborPanel::Settings => render_settings(self, gpu, snap, dock_rect, prog),
                 HarborPanel::None => {}
             }
         }
@@ -572,10 +776,9 @@ impl HarborView {
 
         // Quiet Apple HIG + MUJI frosted glass dock bar
         gpu.draw_glass_panel(dock_rect, dock_r, snap.config.glass_opacity, accent, 0.0);
-        // Solid dock background hitbox so gaps between icons never fall through to WS_EX_TRANSPARENT
         self.hit_map.push(dock_rect, HarborAction::DockBg);
 
-        let utils = [
+        let mut utils = vec![
             (
                 "util:launcher",
                 VectorIcon::LauncherGrid,
@@ -598,6 +801,22 @@ impl HarborView {
                 false,
             ),
         ];
+        if show_phone {
+            utils.push((
+                "util:phone",
+                VectorIcon::Phone,
+                "Móvil",
+                HarborAction::TogglePhoneLink,
+                self.panel == HarborPanel::PhoneLink,
+            ));
+        }
+        utils.push((
+            "util:settings",
+            VectorIcon::Settings,
+            "Ajustes",
+            HarborAction::ToggleSettings,
+            self.panel == HarborPanel::Settings,
+        ));
 
         for (i, rect) in left_rects.iter().enumerate() {
             let (key, icon, label, action, active) = &utils[i];
@@ -744,6 +963,14 @@ impl HarborView {
             }
 
             self.hit_map.push(hit_r, slot.action.clone());
+            self.last_slot_hits.push(SlotHit {
+                rect: hit_r,
+                hwnd: slot.hwnd,
+                pid: slot.pid,
+                path: slot.path.clone(),
+                is_pinned: slot.is_pinned,
+                label: slot.label.clone(),
+            });
         }
 
         // Prune stale slot animation entries to keep memory bounded
@@ -753,10 +980,35 @@ impl HarborView {
                 .retain(|k, _| k.starts_with("util:") || active_keys.contains(k.as_str()));
         }
 
-        // Minimalist right-side status readout (volume + optical battery)
+        // Minimalist right-side status readout (optional DND + volume + battery)
         let status_x = dock_rect.right() - status_w;
         gpu.draw_hairline_v(status_x, dock_rect.y + 14.0, dock_rect.bottom() - 14.0);
-        let chip_r = Rect::new(status_x + 4.0, dock_rect.y + 8.0, status_w - 10.0, dock_h - 16.0);
+        let mut chip_left = status_x + 4.0;
+        if snap.config.show_dnd_control {
+            let dnd_r = Rect::new(chip_left, dock_rect.y + 14.0, 22.0, dock_h - 28.0);
+            draw_vector_icon(
+                gpu,
+                if snap.config.dnd_enabled {
+                    VectorIcon::BellOff
+                } else {
+                    VectorIcon::Bell
+                },
+                dnd_r.inset(3.0),
+                if snap.config.dnd_enabled {
+                    Color::WARN
+                } else {
+                    Color::TEXT_MUTED
+                },
+            );
+            self.hit_map.push(dnd_r, HarborAction::ToggleDnd);
+            chip_left += 22.0;
+        }
+        let chip_r = Rect::new(
+            chip_left,
+            dock_rect.y + 8.0,
+            (dock_rect.right() - chip_left - 6.0).max(40.0),
+            dock_h - 16.0,
+        );
         if cursor.map(|c| chip_r.contains(c)).unwrap_or(false) {
             gpu.fill_rounded_rect(chip_r, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
         }
@@ -802,9 +1054,14 @@ impl HarborView {
         }
         self.hit_map.push(chip_r, HarborAction::ToggleAudio);
 
-        // Chained sliding tooltip pill
+        // Chained sliding tooltip pill (respects show_hover_labels setting)
         let ta = self.tooltip_alpha.value.clamp(0.0, 1.0);
-        if ta > 0.02 && !self.tooltip_active_text.is_empty() && self.panel == HarborPanel::None {
+        if snap.config.show_hover_labels
+            && ta > 0.02
+            && !self.tooltip_active_text.is_empty()
+            && self.panel == HarborPanel::None
+            && self.context_menu.is_none()
+        {
             let tw = self.tooltip_w.value;
             let cx = self.tooltip_x.value;
             let by = self.tooltip_y.value + (1.0 - ta) * 4.0;
@@ -820,377 +1077,54 @@ impl HarborView {
                 TextAlign::Center,
             );
         }
-    }
 
-    fn render_launcher(
-        &mut self,
-        gpu: &mut GpuSurface,
-        snap: &AppSnapshot,
-        dock_rect: Rect,
-        prog: f32,
-    ) {
-        let sc = 0.96 + 0.04 * prog;
-        let w = 540.0 * sc;
-        let h = 408.0 * sc;
-        let x = dock_rect.center_x() - w * 0.5;
-        let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
-        let panel = Rect::new(x, y, w, h);
-        self.last_panel_rect = Some(panel);
-        let pad = 12.0;
-        let radius = 20.0;
-        let row_r = nested_radius(radius, pad);
-
-        gpu.draw_glass_panel(
-            panel,
-            radius,
-            (snap.config.glass_opacity + 0.06).min(0.94),
-            snap.accent.rgb,
-            0.0,
-        );
-        self.hit_map.push(panel, HarborAction::PanelBg);
-        gpu.push_clip(panel.inset(1.0));
-
-        // Clean borderless search row with vector magnifier + hairline divider
-        let search_r = Rect::new(panel.x + pad + 4.0, panel.y + 8.0, panel.w - (pad + 4.0) * 2.0, 42.0);
-        draw_vector_icon(
-            gpu,
-            VectorIcon::Search,
-            Rect::new(search_r.x + 2.0, search_r.center_y() - 9.0, 18.0, 18.0),
-            Color::TEXT_MUTED.with_alpha(prog),
-        );
-
-        let display_q = if self.query.is_empty() {
-            "Buscar aplicaciones, cálculos o URLs…".to_string()
-        } else {
-            format!("{}│", self.query)
-        };
-        gpu.draw_text(
-            &display_q,
-            Rect::new(search_r.x + 30.0, search_r.y, search_r.w - 34.0, search_r.h),
-            14.5,
-            if self.query.is_empty() {
-                Color::TEXT_MUTED.with_alpha(prog)
-            } else {
-                Color::TEXT_PRIMARY.with_alpha(prog)
-            },
-            FontKind::Body,
-            TextAlign::Left,
-        );
-
-        let div_y = search_r.bottom() + 4.0;
-        gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, div_y);
-
-        // Gliding selection row highlight behind active result
-        let list_top = div_y + 8.0;
-        if !self.search_results.is_empty() {
-            let sel_rect = Rect::new(
-                panel.x + pad,
-                list_top + self.selection_y.value,
-                panel.w - pad * 2.0,
-                LAUNCHER_ROW_H,
-            );
-            if sel_rect.bottom() <= panel.bottom() - 26.0 {
-                gpu.fill_rounded_rect(sel_rect, row_r, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
+        // Right-click native glass context menu for dock icons
+        if let Some(ref cm) = self.context_menu {
+            let mut items: Vec<(&str, ContextAction, bool)> = Vec::new();
+            if let Some(hwnd) = cm.hwnd {
+                items.push(("Enfocar ventana", ContextAction::Focus(hwnd), false));
+                items.push(("Minimizar", ContextAction::Minimize(hwnd), false));
+                items.push(("Cerrar ventana", ContextAction::Close(hwnd), false));
             }
-        }
-
-        let mut ry = list_top;
-        for (i, entry) in self.search_results.iter().enumerate() {
-            if ry + LAUNCHER_ROW_H > panel.bottom() - 26.0 {
-                break;
+            if let Some(pid) = cm.pid {
+                items.push(("Forzar cierre", ContextAction::ForceKill(pid), true));
             }
-            let row = Rect::new(panel.x + pad, ry, panel.w - pad * 2.0, LAUNCHER_ROW_H);
-            self.last_launcher_rows.push(row);
-
-            let icon_r = Rect::new(row.x + 10.0, row.center_y() - 11.0, 22.0, 22.0);
-            match &entry.kind {
-                SearchEntryKind::App { icon_key, .. } => {
-                    if let Some(bmp) = icons::get_cached_icon(icon_key) {
-                        gpu.draw_bgra_bitmap(icon_key, &bmp, icon_r, prog);
-                    } else {
-                        gpu.fill_rounded_rect(icon_r, 6.0, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
-                    }
+            if !cm.path.is_empty() {
+                items.push(("Ejecutar como admin", ContextAction::LaunchAdmin(cm.path.clone()), false));
+                if !cm.path.starts_with("shell:") {
+                    items.push(("Abrir ubicación", ContextAction::OpenLocation(cm.path.clone()), false));
                 }
-                SearchEntryKind::Calc { .. } => {
-                    gpu.fill_rounded_rect(
-                        icon_r,
-                        6.0,
-                        Color::from_rgb_f32(snap.accent.rgb, 0.25 * prog),
-                    );
-                    gpu.draw_text(
-                        "=",
-                        icon_r,
-                        13.0,
-                        Color::TEXT_PRIMARY.with_alpha(prog),
-                        FontKind::Mono,
-                        TextAlign::Center,
-                    );
-                }
-                _ => {
-                    gpu.fill_rounded_rect(icon_r, 6.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-                    gpu.draw_text(
-                        &entry.badge[..1],
-                        icon_r,
-                        10.5,
-                        Color::TEXT_SECONDARY.with_alpha(prog),
-                        FontKind::Mono,
-                        TextAlign::Center,
-                    );
-                }
+                items.push((
+                    if cm.is_pinned { "Desanclar del dock" } else { "Anclar al dock" },
+                    ContextAction::TogglePin(cm.path.clone()),
+                    false,
+                ));
             }
-
-            gpu.draw_text(
-                &entry.title,
-                Rect::new(row.x + 42.0, row.y + 2.0, row.w - 130.0, 19.0),
-                12.5,
-                Color::TEXT_PRIMARY.with_alpha(prog),
-                FontKind::BodyMedium,
-                TextAlign::Left,
-            );
-            gpu.draw_text(
-                &entry.subtitle,
-                Rect::new(row.x + 42.0, row.y + 20.0, row.w - 130.0, 15.0),
-                10.5,
-                Color::TEXT_MUTED.with_alpha(prog),
-                FontKind::Body,
-                TextAlign::Left,
-            );
-
-            // Quiet right-aligned metadata text (no noisy boxed badge)
-            let kind_label = match entry.badge {
-                "ABIERTA" => "Abierta",
-                "CALC" => "Cálculo",
-                "WEB" => "Web",
-                "SYS" => "Sistema",
-                _ => "App",
-            };
-            gpu.draw_text(
-                kind_label,
-                Rect::new(row.right() - 80.0, row.y, 68.0, row.h),
-                10.5,
-                if i == self.selected_idx {
-                    Color::TEXT_SECONDARY.with_alpha(prog)
-                } else {
-                    Color::TEXT_MUTED.with_alpha(prog)
-                },
-                FontKind::Body,
-                TextAlign::Right,
-            );
-
-            self.hit_map.push(row, HarborAction::LauncherSelect(i));
-            ry += LAUNCHER_ROW_H + LAUNCHER_ROW_GAP;
-        }
-
-        // Subtle footer rule + shortcuts hint
-        gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, panel.bottom() - 26.0);
-        gpu.draw_text(
-            "Enter abrir · Ctrl+Shift+Enter admin · Esc cerrar",
-            Rect::new(panel.x + pad, panel.bottom() - 23.0, panel.w - pad * 2.0, 18.0),
-            9.5,
-            Color::TEXT_MUTED.with_alpha(prog),
-            FontKind::Mono,
-            TextAlign::Center,
-        );
-        gpu.pop_clip();
-    }
-
-    fn render_audio(
-        &mut self,
-        gpu: &mut GpuSurface,
-        snap: &AppSnapshot,
-        dock_rect: Rect,
-        prog: f32,
-        cursor: Option<Point>,
-    ) {
-        let (win_w, _) = gpu.logical_size();
-        let sc = 0.96 + 0.04 * prog;
-        let w = 340.0 * sc;
-        let h = 324.0 * sc;
-        // Origin-aware: anchored above the Dock Audio button, clamped within window margins
-        let desired_x = self.audio_trigger_x - w * 0.5;
-        let x = desired_x.clamp(12.0, win_w - w - 12.0);
-        let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
-        let panel = Rect::new(x, y, w, h);
-        self.last_panel_rect = Some(panel);
-        let pad = 16.0;
-        let radius = 18.0;
-
-        gpu.draw_glass_panel(
-            panel,
-            radius,
-            (snap.config.glass_opacity + 0.06).min(0.94),
-            snap.accent.rgb,
-            0.0,
-        );
-        self.hit_map.push(panel, HarborAction::PanelBg);
-        gpu.push_clip(panel.inset(1.0));
-
-        // Master volume row (clean editorial, zero card wrapper)
-        gpu.draw_text(
-            "Sonido",
-            Rect::new(panel.x + pad, panel.y + 12.0, 160.0, 20.0),
-            13.0,
-            Color::TEXT_PRIMARY.with_alpha(prog),
-            FontKind::DisplaySemiBold,
-            TextAlign::Left,
-        );
-        gpu.draw_text(
-            &format!("{}%", snap.audio.volume),
-            Rect::new(panel.right() - pad - 48.0, panel.y + 12.0, 48.0, 20.0),
-            11.5,
-            Color::TEXT_SECONDARY.with_alpha(prog),
-            FontKind::Mono,
-            TextAlign::Right,
-        );
-
-        let mute_r = Rect::new(panel.x + pad, panel.y + 42.0, 28.0, 24.0);
-        draw_vector_icon(
-            gpu,
-            Self::volume_icon(snap.audio.muted, snap.audio.volume),
-            mute_r.inset(3.0),
-            if snap.audio.muted {
-                Color::DANGER.with_alpha(prog)
-            } else {
-                Color::TEXT_PRIMARY.with_alpha(prog)
-            },
-        );
-        self.hit_map.push(mute_r, HarborAction::MasterMute);
-
-        let master_slider = Rect::new(mute_r.right() + 10.0, panel.y + 43.0, panel.w - pad * 2.0 - 40.0, 22.0);
-        let master_active =
-            self.dragging_master || cursor.map(|c| master_slider.contains(c)).unwrap_or(false);
-        gpu.draw_slider(
-            master_slider,
-            snap.audio.volume as f32 / 100.0,
-            snap.accent.rgb,
-            snap.audio.muted,
-            master_active,
-        );
-        self.last_master_slider = Some(master_slider);
-        self.hit_map
-            .push(master_slider, HarborAction::MasterVolume(master_slider));
-
-        let mut sy = panel.y + 78.0;
-        gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, sy);
-        sy += 12.0;
-
-        // Per-app WASAPI sessions
-        gpu.draw_text(
-            "Aplicaciones",
-            Rect::new(panel.x + pad, sy, 160.0, 16.0),
-            10.5,
-            Color::TEXT_MUTED.with_alpha(prog),
-            FontKind::BodyMedium,
-            TextAlign::Left,
-        );
-        sy += 20.0;
-
-        if snap.audio.sessions.is_empty() {
-            gpu.draw_text(
-                "Sin audio activo",
-                Rect::new(panel.x + pad, sy, panel.w - pad * 2.0, 22.0),
-                11.0,
-                Color::TEXT_MUTED.with_alpha(prog),
-                FontKind::Body,
-                TextAlign::Left,
-            );
-            sy += 28.0;
-        } else {
-            for sess in snap.audio.sessions.iter().take(4) {
-                let smute_r = Rect::new(panel.x + pad, sy, 22.0, 22.0);
-                draw_vector_icon(
-                    gpu,
-                    Self::volume_icon(sess.muted, sess.volume),
-                    smute_r.inset(3.0),
-                    if sess.muted {
-                        Color::DANGER.with_alpha(prog)
-                    } else {
-                        Color::TEXT_SECONDARY.with_alpha(prog)
-                    },
-                );
-                self.hit_map.push(smute_r, HarborAction::SessionMute(sess.pid));
-
+            let mw = 196.0;
+            let row_h = 26.0;
+            let mh = 28.0 + items.len() as f32 * row_h + 8.0;
+            let menu_r = Rect::new(cm.x.clamp(12.0, win_w - mw - 12.0), cm.y.clamp(12.0, win_h - mh - 12.0), mw, mh);
+            gpu.draw_glass_panel(menu_r, 12.0, 0.94, accent, 0.0);
+            self.hit_map.push(menu_r, HarborAction::PanelBg);
+            gpu.draw_text(&cm.label, Rect::new(menu_r.x + 12.0, menu_r.y + 6.0, mw - 24.0, 18.0), 10.5, Color::TEXT_MUTED, FontKind::BodyMedium, TextAlign::Left);
+            gpu.draw_hairline_h(menu_r.x + 8.0, menu_r.right() - 8.0, menu_r.y + 25.0);
+            let mut my = menu_r.y + 29.0;
+            for (lbl, act, danger) in items {
+                let rr = Rect::new(menu_r.x + 6.0, my, mw - 12.0, row_h);
+                if cursor.map(|c| rr.contains(c)).unwrap_or(false) {
+                    gpu.fill_rounded_rect(rr, 7.0, Color::rgba(1.0, 1.0, 1.0, 0.1));
+                }
                 gpu.draw_text(
-                    &sess.name,
-                    Rect::new(smute_r.right() + 6.0, sy, 86.0, 22.0),
+                    lbl,
+                    Rect::new(rr.x + 8.0, rr.y, rr.w - 16.0, rr.h),
                     11.0,
-                    Color::TEXT_PRIMARY.with_alpha(0.88 * prog),
+                    if danger { Color::DANGER } else { Color::TEXT_PRIMARY },
                     FontKind::Body,
                     TextAlign::Left,
                 );
-
-                let slider = Rect::new(smute_r.right() + 98.0, sy, panel.w - pad * 2.0 - 156.0, 22.0);
-                let s_active = self.dragging_pid == Some(sess.pid)
-                    || cursor.map(|c| slider.contains(c)).unwrap_or(false);
-                gpu.draw_slider(slider, sess.volume as f32 / 100.0, snap.accent.rgb, sess.muted, s_active);
-                self.last_session_sliders.push((sess.pid, slider));
-                self.hit_map.push(
-                    slider,
-                    HarborAction::SessionVolume {
-                        pid: sess.pid,
-                        rect: slider,
-                    },
-                );
-
-                gpu.draw_text(
-                    &format!("{}%", sess.volume),
-                    Rect::new(panel.right() - pad - 34.0, sy, 34.0, 22.0),
-                    10.0,
-                    Color::TEXT_MUTED.with_alpha(prog),
-                    FontKind::Mono,
-                    TextAlign::Right,
-                );
-                sy += 27.0;
+                self.hit_map.push(rr, HarborAction::Context(act));
+                my += row_h;
             }
         }
-
-        // Output device list separated by hairline (check mark on active device)
-        let dev_div = (sy + 6.0).max(panel.y + 196.0);
-        gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, dev_div);
-        let mut dy = dev_div + 10.0;
-        gpu.draw_text(
-            "Salida",
-            Rect::new(panel.x + pad, dy, 120.0, 16.0),
-            10.5,
-            Color::TEXT_MUTED.with_alpha(prog),
-            FontKind::BodyMedium,
-            TextAlign::Left,
-        );
-        dy += 18.0;
-
-        for dev in snap.audio.output_devices.iter().take(3) {
-            if dy + 24.0 > panel.bottom() - 8.0 {
-                break;
-            }
-            let dr = Rect::new(panel.x + 8.0, dy, panel.w - 16.0, 26.0);
-            let hovered = cursor.map(|c| dr.contains(c)).unwrap_or(false);
-            if hovered {
-                gpu.fill_rounded_rect(dr, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.07 * prog));
-            }
-            if dev.is_default {
-                draw_vector_icon(
-                    gpu,
-                    VectorIcon::Check,
-                    Rect::new(dr.x + 8.0, dr.center_y() - 7.0, 14.0, 14.0),
-                    Color::from_rgb_f32(snap.accent.rgb, prog),
-                );
-            }
-            gpu.draw_text(
-                &dev.name,
-                Rect::new(dr.x + 28.0, dr.y, dr.w - 36.0, dr.h),
-                11.0,
-                if dev.is_default {
-                    Color::TEXT_PRIMARY.with_alpha(prog)
-                } else {
-                    Color::TEXT_SECONDARY.with_alpha(prog)
-                },
-                FontKind::Body,
-                TextAlign::Left,
-            );
-            self.hit_map
-                .push(dr, HarborAction::SetOutputDevice(dev.id.clone()));
-            dy += 28.0;
-        }
-        gpu.pop_clip();
     }
 }

@@ -1,7 +1,7 @@
 use crate::state::AppSnapshot;
 use crate::zenith_tabs::{
-    render_clock_tab, render_music_tab, render_notifications_tab, render_shelf_tab,
-    render_system_tab, render_timers_tab, timer_compact_label,
+    render_chat_tab, render_clock_tab, render_music_tab, render_notifications_tab,
+    render_shelf_tab, render_system_tab, render_timers_tab, timer_compact_label,
 };
 use chrono::{Local, Timelike};
 use horizon_core::icons;
@@ -31,6 +31,7 @@ pub enum ZenithTab {
     System,
     Notifications,
     Shelf,
+    Chat,
 }
 
 impl ZenithTab {
@@ -42,6 +43,7 @@ impl ZenithTab {
             Self::System => VectorIcon::Cpu,
             Self::Notifications => VectorIcon::Bell,
             Self::Shelf => VectorIcon::Folder,
+            Self::Chat => VectorIcon::Sparkles,
         }
     }
 }
@@ -76,6 +78,12 @@ pub enum ZenithAction {
     CallToggleDeafen,
     CallFocus,
     DismissBanner,
+    ChatFocusInput,
+    ChatSend,
+    ChatReset,
+    ChatToggleMode,
+    ChatRunAction(usize, usize),
+    OpenSettings,
 }
 
 pub struct ZenithView {
@@ -99,6 +107,9 @@ pub struct ZenithView {
     pub dragging_scrubber: bool,
     pub notif_scroll: f32,
     pub shelf_scroll: f32,
+    pub chat_scroll: f32,
+    pub chat_input: String,
+    pub chat_focused: bool,
     last_hover_at: Option<Instant>,
     was_hidden: bool,
 }
@@ -127,6 +138,9 @@ impl ZenithView {
             dragging_scrubber: false,
             notif_scroll: 0.0,
             shelf_scroll: 0.0,
+            chat_scroll: 0.0,
+            chat_input: String::new(),
+            chat_focused: false,
             last_hover_at: None,
             was_hidden: false,
         }
@@ -185,6 +199,9 @@ impl ZenithView {
         }
         if ew.shelf {
             tabs.push(ZenithTab::Shelf);
+        }
+        if ew.chat {
+            tabs.push(ZenithTab::Chat);
         }
         if tabs.is_empty() {
             tabs.push(ZenithTab::Clock);
@@ -768,6 +785,28 @@ impl ZenithView {
             self.hit_map.push(r, ZenithAction::SelectTab(*tab));
         }
 
+        let set_r = Rect::new(pill.right() - pad - 60.0, tab_y + 2.0, 28.0, 28.0);
+        let set_hovered = self.hover == Some(ZenithAction::OpenSettings);
+        if set_hovered {
+            gpu.fill_circle(
+                set_r.center_x(),
+                set_r.center_y(),
+                14.0,
+                Color::rgba(1.0, 1.0, 1.0, 0.12 * a),
+            );
+        }
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Settings,
+            set_r.inset(6.0),
+            if set_hovered {
+                Color::TEXT_PRIMARY.with_alpha(a)
+            } else {
+                Color::TEXT_MUTED.with_alpha(a)
+            },
+        );
+        self.hit_map.push(set_r, ZenithAction::OpenSettings);
+
         let close_r = Rect::new(pill.right() - pad - 28.0, tab_y + 2.0, 28.0, 28.0);
         let close_hovered = self.hover == Some(ZenithAction::ToggleExpand);
         if close_hovered {
@@ -807,6 +846,7 @@ impl ZenithView {
             ZenithTab::System => render_system_tab(self, gpu, snap, body, a),
             ZenithTab::Notifications => render_notifications_tab(self, gpu, snap, body, a),
             ZenithTab::Shelf => render_shelf_tab(self, gpu, snap, body, a),
+            ZenithTab::Chat => render_chat_tab(self, gpu, snap, body, a),
         }
 
         gpu.pop_clip();

@@ -1,4 +1,5 @@
 use horizon_core::accent::WindowsAccent;
+use horizon_core::antigravity::AgyAction;
 use horizon_core::audio::{AudioState, PowerStatus};
 use horizon_core::bluetooth::BluetoothDevice;
 use horizon_core::calendar::CalendarEvent;
@@ -7,6 +8,7 @@ use horizon_core::discord_rpc::DiscordVoiceState;
 use horizon_core::launcher::{LauncherApp, PinnedApp};
 use horizon_core::media::{MediaState, ParsedLyrics};
 use horizon_core::notifications::{IncomingCallEvent, WindowsNotification};
+use horizon_core::phone_link::{PhoneAppItem, PhoneLinkState};
 use horizon_core::shelf::ShelfItem;
 use horizon_core::storage::HorizonConfig;
 use horizon_core::system_stats::{SystemStats, WeatherData};
@@ -19,6 +21,23 @@ use std::time::Instant;
 pub struct LiveBanner {
     pub notif: WindowsNotification,
     pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String, // "user" | "assistant" | "error"
+    pub text: String,
+    pub actions: Vec<AgyAction>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgyUiState {
+    pub messages: Vec<ChatMessage>,
+    pub streaming: bool,
+    pub status: Option<String>,
+    pub partial_text: String,
+    pub quick_reply: String,
+    pub quick_streaming: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,7 +62,12 @@ pub struct AppSnapshot {
     pub incoming_call: Option<IncomingCallEvent>,
     pub call_state: CallState,
     pub discord_voice: Arc<DiscordVoiceState>,
+    pub discord_status: Option<String>,
     pub shelf_items: Arc<Vec<ShelfItem>>,
+    pub phone_state: PhoneLinkState,
+    pub phone_apps: Arc<Vec<PhoneAppItem>>,
+    pub agy: AgyUiState,
+    pub autostart_enabled: bool,
     pub zenith_hide_mode: HideMode,
     pub harbor_hide_mode: HideMode,
     pub harbor_overlapped: bool,

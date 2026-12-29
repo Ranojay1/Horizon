@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod harbor_panels;
+#[cfg(windows)]
 mod harbor_view;
 #[cfg(windows)]
 mod state;
@@ -11,29 +13,43 @@ mod zenith_view;
 
 #[cfg(windows)]
 fn run_windows_app() -> Result<(), String> {
-    use crate::harbor_view::{HARBOR_WIN_H, HARBOR_WIN_W, HarborAction, HarborPanel, HarborView};
-    use crate::state::AppSnapshot;
+    use crate::harbor_panels::{SettingsAction, SettingsField};
+    use crate::harbor_view::{
+        ContextAction, HARBOR_WIN_H, HARBOR_WIN_W, HarborAction, HarborPanel, HarborView,
+    };
+    use crate::state::{AppSnapshot, ChatMessage};
     use crate::zenith_view::{ZENITH_WIN_H, ZENITH_WIN_W, ZenithAction, ZenithView};
     use chrono::Timelike;
     use horizon_core::accent::get_windows_accent;
+    use horizon_core::antigravity::{
+        AgyStreamEvent, execute_horizon_action, extract_horizon_actions, load_shared_chat,
+        reset_session, send_prompt, strip_action_tags,
+    };
     use horizon_core::audio::{
         get_audio_state, get_power_status, set_default_audio_device, set_master_volume,
         set_session_volume, toggle_master_mute, toggle_session_mute,
     };
+    use horizon_core::autostart::{get_autostart_enabled, set_autostart_enabled};
     use horizon_core::bluetooth::get_bluetooth_devices;
     use horizon_core::calendar::fetch_calendar_events;
     use horizon_core::call::{focus_call_window, get_call_state, toggle_deafen, toggle_mic_mute};
     use horizon_core::discord_rpc::{
-        discord_toggle_deafen, discord_toggle_mute, get_discord_voice_state, is_discord_connected,
-        reconnect_discord_rpc,
+        connect_discord_rpc, disconnect_discord_rpc, discord_toggle_deafen, discord_toggle_mute,
+        get_discord_voice_state, is_discord_connected, reconnect_discord_rpc,
     };
-    use horizon_core::hotkey::{HotkeyEvent, start_hotkey_listener};
-    use horizon_core::launcher::{get_installed_apps, get_pinned_apps, write_clipboard_text};
+    use horizon_core::hotkey::{HotkeyEvent, set_launcher_hotkey, start_hotkey_listener};
+    use horizon_core::launcher::{
+        SearchEntryKind, get_installed_apps, get_pinned_apps, read_clipboard_text,
+        write_clipboard_text,
+    };
     use horizon_core::media::{ParsedLyrics, fetch_lyrics, get_media_state, media_control, media_seek};
     use horizon_core::notifications::{
         PolledNotification, get_dnd, get_latest_notification_id, get_notification_history,
         incoming_calls_suppressed, notification_exists, notifications_enabled,
         poll_new_notifications, set_dnd, set_notifications_enabled, suppress_incoming_calls_for_ms,
+    };
+    use horizon_core::phone_link::{
+        get_phone_link_apps, get_phone_link_state, open_phone_link_uri,
     };
     use horizon_core::shelf::{
         add_shelf_paths, clear_shelf_items, get_shelf_items, open_shelf_item, pick_files_dialog,
@@ -47,12 +63,13 @@ fn run_windows_app() -> Result<(), String> {
     };
     use horizon_core::watchdog;
     use horizon_core::windows_mgr::{
-        HideMode, detect_hide_mode, focus_or_toggle_window, get_open_windows, is_dock_overlapped,
-        launch_app, toggle_show_desktop,
+        HideMode, close_window, detect_hide_mode, focus_or_toggle_window, get_open_windows,
+        is_dock_overlapped, kill_processes, launch_app, minimize_window, open_file_location,
+        toggle_show_desktop,
     };
     use horizon_ui::d2d::GpuSurface;
     use horizon_ui::tray::{
-        CMD_OPEN_LAUNCHER, CMD_QUIT, CMD_RESTORE_TASKBAR, CMD_TOGGLE_HARBOR,
+        CMD_OPEN_LAUNCHER, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RESTORE_TASKBAR, CMD_TOGGLE_HARBOR,
         CMD_TOGGLE_SMART_AUTOHIDE, CMD_TOGGLE_TASKBAR, CMD_TOGGLE_ZENITH, TrayIcon,
     };
     use horizon_ui::window::{
@@ -123,13 +140,35 @@ fn run_windows_app() -> Result<(), String> {
 
     let tray = TrayIcon::add(harbor_win.hwnd, "Horizon Native (Zero WebView)")?;
 
-    let initial_snap = AppSnapshot {
+    let mut initial_snap = AppSnapshot {
         config: config.clone(),
         accent: get_windows_accent(),
         pinned: Arc::new(get_pinned_apps()),
+        autostart_enabled: get_autostart_enabled(),
         ..Default::default()
     };
+    let saved_chat = load_shared_chat();
+    for m in saved_chat.messages {
+        initial_snap.agy.messages.push(ChatMessage {
+            role: m.role,
+            text: m.text,
+            actions: m
+                .actions
+                .into_iter()
+                .map(|v| {
+                    let lbl = horizon_core::antigravity::describe_action(&v);
+                    horizon_core::antigravity::AgyAction {
+                        raw: v,
+                        label: lbl,
+                        executed: true,
+                        needs_confirm: false,
+                    }
+                })
+                .collect(),
+        });
+    }
     let shared_snap = Arc::new(Mutex::new(initial_snap));
+    let (agy_tx, mut agy_rx) = tokio::sync::mpsc::unbounded_channel::<(bool, AgyStreamEvent)>();
 
     // Generation counters & adaptive polling coordination flags
     let zenith_gen = Arc::new(AtomicU64::new(1));
@@ -392,17 +431,23 @@ fn run_windows_app() -> Result<(), String> {
         }
     });
 
-    // Load Shelf items & initial Windows notification history
+    // Load Shelf items, Phone Link state & apps
     let notif_refresh_notify = Arc::new(tokio::sync::Notify::new());
     let snap_shelf = Arc::clone(&shared_snap);
     let z_gen_shelf = Arc::clone(&zenith_gen);
+    let h_gen_phone = Arc::clone(&harbor_gen);
     rt.spawn(async move {
-        let items = tokio::task::spawn_blocking(get_shelf_items)
-            .await
-            .unwrap_or_default();
+        let (items, ps, pa) = tokio::task::spawn_blocking(|| {
+            (get_shelf_items(), get_phone_link_state(), get_phone_link_apps())
+        })
+        .await
+        .unwrap_or_default();
         if let Ok(mut g) = snap_shelf.lock() {
             g.shelf_items = Arc::new(items);
+            g.phone_state = ps;
+            g.phone_apps = Arc::new(pa);
             z_gen_shelf.fetch_add(1, Ordering::Release);
+            h_gen_phone.fetch_add(1, Ordering::Release);
         }
     });
 
@@ -628,6 +673,74 @@ fn run_windows_app() -> Result<(), String> {
             h_had_event = true;
         }
 
+        // Drain Antigravity AI streaming events (main chat + launcher quick reply)
+        while let Ok((is_quick, ev)) = agy_rx.try_recv() {
+            if let Ok(mut g) = shared_snap.lock() {
+                match ev {
+                    AgyStreamEvent::Init { .. } => {}
+                    AgyStreamEvent::Status { text } => {
+                        if !is_quick {
+                            g.agy.streaming = true;
+                            g.agy.status = Some(text);
+                            z_had_event = true;
+                        }
+                    }
+                    AgyStreamEvent::Delta { text } => {
+                        if is_quick {
+                            g.agy.quick_streaming = true;
+                            g.agy.quick_reply.push_str(&text);
+                            h_had_event = true;
+                        } else {
+                            g.agy.streaming = true;
+                            g.agy.partial_text.push_str(&text);
+                            z_had_event = true;
+                        }
+                    }
+                    AgyStreamEvent::Done { full_text, .. } => {
+                        if is_quick {
+                            g.agy.quick_streaming = false;
+                            g.agy.quick_reply = strip_action_tags(&full_text);
+                            h_had_event = true;
+                        } else {
+                            g.agy.streaming = false;
+                            g.agy.status = None;
+                            g.agy.partial_text.clear();
+                            let actions = extract_horizon_actions(&full_text);
+                            let clean = strip_action_tags(&full_text);
+                            g.agy.messages.push(ChatMessage {
+                                role: "assistant".into(),
+                                text: clean,
+                                actions,
+                            });
+                            if g.agy.messages.len() > 40 {
+                                g.agy.messages.remove(0);
+                            }
+                            persist_agy_chat(&g.agy.messages, &g.config.agy_mode);
+                            z_had_event = true;
+                        }
+                    }
+                    AgyStreamEvent::Error { message } => {
+                        if is_quick {
+                            g.agy.quick_streaming = false;
+                            g.agy.quick_reply = message;
+                            h_had_event = true;
+                        } else {
+                            g.agy.streaming = false;
+                            g.agy.status = None;
+                            g.agy.partial_text.clear();
+                            g.agy.messages.push(ChatMessage {
+                                role: "error".into(),
+                                text: message,
+                                actions: Vec::new(),
+                            });
+                            z_had_event = true;
+                        }
+                    }
+                }
+                snap.agy = g.agy.clone();
+            }
+        }
+
         let events = drain_events();
         for (hwnd, ev) in events {
             match ev {
@@ -646,6 +759,11 @@ fn run_windows_app() -> Result<(), String> {
                     CMD_OPEN_LAUNCHER => {
                         let opened = harbor_view.toggle_launcher(&snap, false);
                         harbor_win.set_activatable(opened);
+                        h_had_event = true;
+                    }
+                    CMD_OPEN_SETTINGS => {
+                        harbor_view.open_settings(&snap);
+                        harbor_win.set_activatable(true);
                         h_had_event = true;
                     }
                     CMD_TOGGLE_ZENITH => {
@@ -928,11 +1046,163 @@ fn run_windows_app() -> Result<(), String> {
                                         }
                                         zenith_gen.fetch_add(1, Ordering::Release);
                                     }
+                                    ZenithAction::ChatFocusInput => {
+                                        zenith_view.chat_focused = true;
+                                        zenith_win.set_activatable(true);
+                                    }
+                                    ZenithAction::ChatSend => {
+                                        let prompt = zenith_view.chat_input.trim().to_string();
+                                        if !prompt.is_empty() {
+                                            zenith_view.chat_input.clear();
+                                            let (mode, model) = if let Ok(mut g) = shared_snap.lock() {
+                                                g.agy.messages.push(ChatMessage {
+                                                    role: "user".into(),
+                                                    text: prompt.clone(),
+                                                    actions: Vec::new(),
+                                                });
+                                                g.agy.streaming = true;
+                                                g.agy.partial_text.clear();
+                                                g.agy.status = Some("Pensando…".into());
+                                                persist_agy_chat(&g.agy.messages, &g.config.agy_mode);
+                                                snap.agy = g.agy.clone();
+                                                (g.config.agy_mode.clone(), g.config.agy_model.clone())
+                                            } else {
+                                                ("fast".into(), String::new())
+                                            };
+                                            let outer_tx = agy_tx.clone();
+                                            rt.spawn(async move {
+                                                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                                                let fwd = outer_tx.clone();
+                                                tokio::spawn(async move {
+                                                    while let Some(ev) = rx.recv().await {
+                                                        let _ = fwd.send((false, ev));
+                                                    }
+                                                });
+                                                if let Err(err) = send_prompt(prompt, mode, model, tx).await {
+                                                    let _ = outer_tx.send((false, AgyStreamEvent::Error { message: err }));
+                                                }
+                                            });
+                                        }
+                                    }
+                                    ZenithAction::ChatReset => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.agy.messages.clear();
+                                            g.agy.partial_text.clear();
+                                            g.agy.streaming = false;
+                                            persist_agy_chat(&g.agy.messages, &g.config.agy_mode);
+                                            snap.agy = g.agy.clone();
+                                        }
+                                        zenith_view.chat_scroll = 0.0;
+                                        rt.spawn(reset_session());
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::ChatToggleMode => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.config.agy_mode = if g.config.agy_mode == "deep" {
+                                                "fast".into()
+                                            } else {
+                                                "deep".into()
+                                            };
+                                            let _ = save_config(&g.config);
+                                            snap.config.agy_mode = g.config.agy_mode.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::ChatRunAction(mi, ai) => {
+                                        if let Some(act) = snap
+                                            .agy
+                                            .messages
+                                            .get(mi)
+                                            .and_then(|m| m.actions.get(ai))
+                                            .cloned()
+                                        {
+                                            let _ = execute_horizon_action(&act.raw);
+                                            if let Ok(mut g) = shared_snap.lock()
+                                                && let Some(slot) = g
+                                                    .agy
+                                                    .messages
+                                                    .get_mut(mi)
+                                                    .and_then(|m| m.actions.get_mut(ai))
+                                            {
+                                                slot.executed = true;
+                                                snap.agy = g.agy.clone();
+                                            }
+                                            zenith_gen.fetch_add(1, Ordering::Release);
+                                        }
+                                    }
+                                    ZenithAction::OpenSettings => {
+                                        harbor_view.open_settings(&snap);
+                                        harbor_win.set_activatable(true);
+                                        h_had_event = true;
+                                    }
                                     ZenithAction::PanelBg
                                     | ZenithAction::ToggleExpand
                                     | ZenithAction::SelectTab(_) => {}
                                 }
                             }
+                        }
+                        WindowEvent::Char(ch) if zenith_view.chat_focused => {
+                            if ch == '\x08' {
+                                zenith_view.chat_input.pop();
+                            } else if !ch.is_control() && zenith_view.chat_input.len() < 400 {
+                                zenith_view.chat_input.push(ch);
+                            }
+                        }
+                        WindowEvent::KeyDown(vk) if zenith_view.chat_focused => {
+                            const VK_RETURN: u32 = 0x0D;
+                            const VK_ESCAPE: u32 = 0x1B;
+                            const VK_V: u32 = 0x56;
+                            if vk == VK_ESCAPE {
+                                zenith_view.chat_focused = false;
+                                zenith_win.set_activatable(false);
+                            } else if vk == VK_V && horizon_ui::window::is_ctrl_down() {
+                                if let Some(clip) = read_clipboard_text() {
+                                    zenith_view.chat_input.push_str(clip.trim());
+                                }
+                            } else if vk == VK_RETURN {
+                                let prompt = zenith_view.chat_input.trim().to_string();
+                                if !prompt.is_empty() {
+                                    zenith_view.chat_input.clear();
+                                    let (mode, model) = if let Ok(mut g) = shared_snap.lock() {
+                                        g.agy.messages.push(ChatMessage {
+                                            role: "user".into(),
+                                            text: prompt.clone(),
+                                            actions: Vec::new(),
+                                        });
+                                        g.agy.streaming = true;
+                                        g.agy.partial_text.clear();
+                                        g.agy.status = Some("Pensando…".into());
+                                        persist_agy_chat(&g.agy.messages, &g.config.agy_mode);
+                                        snap.agy = g.agy.clone();
+                                        (g.config.agy_mode.clone(), g.config.agy_model.clone())
+                                    } else {
+                                        ("fast".into(), String::new())
+                                    };
+                                    let outer_tx = agy_tx.clone();
+                                    rt.spawn(async move {
+                                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                                        let fwd = outer_tx.clone();
+                                        tokio::spawn(async move {
+                                            while let Some(ev) = rx.recv().await {
+                                                let _ = fwd.send((false, ev));
+                                            }
+                                        });
+                                        if let Err(err) = send_prompt(prompt, mode, model, tx).await {
+                                            let _ = outer_tx.send((false, AgyStreamEvent::Error { message: err }));
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        WindowEvent::FocusLost if zenith_view.chat_focused => {
+                            zenith_view.chat_focused = false;
+                            zenith_win.set_activatable(false);
+                        }
+                        WindowEvent::MouseWheel(delta)
+                            if zenith_view.expanded
+                                && zenith_view.tab == zenith_view::ZenithTab::Chat =>
+                        {
+                            zenith_view.chat_scroll = (zenith_view.chat_scroll - delta * 28.0).max(0.0);
                         }
                         WindowEvent::DropFiles(paths) => {
                             if let Ok(items) = add_shelf_paths(&paths)
@@ -990,10 +1260,25 @@ fn run_windows_app() -> Result<(), String> {
                         }
                         WindowEvent::MouseUp(_) => harbor_view.handle_up(),
                         WindowEvent::MouseLeave => harbor_view.handle_leave(),
+                        WindowEvent::RightUp(p) => {
+                            if harbor_view.handle_right_up(p) {
+                                h_had_event = true;
+                            }
+                        }
+                        WindowEvent::MiddleUp(p) if snap.config.quick_kill_enabled => {
+                            if let Some(pid) = harbor_view.find_slot_pid_at(p) {
+                                kill_processes(&[pid]);
+                                harbor_gen.fetch_add(1, Ordering::Release);
+                            }
+                        }
                         WindowEvent::MouseDown(p) => {
                             if let Some(act) = harbor_view.handle_down(p) {
                                 match act {
                                     HarborAction::DockBg | HarborAction::PanelBg => {}
+                                    HarborAction::ClosePanel => {
+                                        harbor_view.close_panel();
+                                        harbor_win.set_activatable(false);
+                                    }
                                     HarborAction::ToggleLauncher => {
                                         let opened = harbor_view.toggle_launcher(&snap, false);
                                         harbor_win.set_activatable(opened);
@@ -1008,10 +1293,43 @@ fn run_windows_app() -> Result<(), String> {
                                             };
                                         harbor_win.set_activatable(false);
                                     }
+                                    HarborAction::TogglePhoneLink => {
+                                        harbor_view.panel =
+                                            if harbor_view.panel == HarborPanel::PhoneLink {
+                                                HarborPanel::None
+                                            } else {
+                                                HarborPanel::PhoneLink
+                                            };
+                                        harbor_win.set_activatable(false);
+                                    }
+                                    HarborAction::ToggleSettings => {
+                                        if harbor_view.panel == HarborPanel::Settings {
+                                            harbor_view.close_panel();
+                                            harbor_win.set_activatable(false);
+                                        } else {
+                                            harbor_view.open_settings(&snap);
+                                            harbor_win.set_activatable(true);
+                                        }
+                                    }
+                                    HarborAction::ToggleDnd => {
+                                        let next = !snap.config.dnd_enabled;
+                                        let _ = set_dnd(next);
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.config.dnd_enabled = next;
+                                            let _ = save_config(&g.config);
+                                            snap.config.dnd_enabled = next;
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                        harbor_gen.fetch_add(1, Ordering::Release);
+                                    }
                                     HarborAction::ShowDesktop => toggle_show_desktop(),
                                     HarborAction::DockWindow(wh) => {
                                         harbor_view.close_panel();
-                                        focus_or_toggle_window(wh);
+                                        if snap.config.minimize_on_click {
+                                            focus_or_toggle_window(wh);
+                                        } else {
+                                            horizon_core::windows_mgr::focus_window(wh);
+                                        }
                                     }
                                     HarborAction::DockLaunch { path } => {
                                         harbor_view.close_panel();
@@ -1028,6 +1346,339 @@ fn run_windows_app() -> Result<(), String> {
                                         );
                                         harbor_view.close_panel();
                                         harbor_win.set_activatable(false);
+                                    }
+                                    HarborAction::LauncherAdmin(idx) => {
+                                        execute_search_entry(
+                                            harbor_view.search_results.get(idx).cloned(),
+                                            true,
+                                            &shared_snap,
+                                        );
+                                        harbor_view.close_panel();
+                                        harbor_win.set_activatable(false);
+                                    }
+                                    HarborAction::OpenPhoneUri(uri) => {
+                                        let _ = open_phone_link_uri(&uri);
+                                        harbor_view.close_panel();
+                                    }
+                                    HarborAction::Context(cact) => {
+                                        harbor_view.context_menu = None;
+                                        match cact {
+                                            ContextAction::Focus(wh) => {
+                                                horizon_core::windows_mgr::focus_window(wh);
+                                            }
+                                            ContextAction::Minimize(wh) => minimize_window(wh),
+                                            ContextAction::Close(wh) => close_window(wh),
+                                            ContextAction::ForceKill(pid) => kill_processes(&[pid]),
+                                            ContextAction::LaunchAdmin(path) => {
+                                                let _ = launch_app(&path, true);
+                                            }
+                                            ContextAction::OpenLocation(path) => {
+                                                open_file_location(&path);
+                                            }
+                                            ContextAction::TogglePin(path) => {
+                                                let norm = path.to_ascii_lowercase();
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    if let Some(pos) = g
+                                                        .config
+                                                        .custom_pins
+                                                        .iter()
+                                                        .position(|p| p.eq_ignore_ascii_case(&norm))
+                                                    {
+                                                        g.config.custom_pins.remove(pos);
+                                                    } else {
+                                                        g.config.custom_pins.push(path);
+                                                    }
+                                                    let _ = save_config(&g.config);
+                                                    snap.config.custom_pins = g.config.custom_pins.clone();
+                                                }
+                                            }
+                                        }
+                                        harbor_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    HarborAction::Settings(sact) => {
+                                        match sact {
+                                            SettingsAction::SelectTab(t) => {
+                                                harbor_view.settings_tab = t;
+                                            }
+                                            SettingsAction::ToggleAutostart => {
+                                                let next = !snap.autostart_enabled;
+                                                if let Ok(saved) = set_autostart_enabled(next)
+                                                    && let Ok(mut g) = shared_snap.lock()
+                                                {
+                                                    g.autostart_enabled = saved;
+                                                    snap.autostart_enabled = saved;
+                                                }
+                                            }
+                                            SettingsAction::ToggleHideTaskbar => {
+                                                let next = !taskbar::is_hidden();
+                                                taskbar::set_hidden(next);
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.hide_native_taskbar = next;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleSmartAutoHide => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.smart_auto_hide = !g.config.smart_auto_hide;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleFullscreenHide => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.auto_hide_fullscreen = !g.config.auto_hide_fullscreen;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::CycleHotkey => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.hotkey_preset = match g.config.hotkey_preset.as_str() {
+                                                        "alt_space" => "ctrl_space",
+                                                        "ctrl_space" => "alt_q",
+                                                        "alt_q" => "none",
+                                                        _ => "alt_space",
+                                                    }
+                                                    .to_string();
+                                                    set_launcher_hotkey(&g.config.hotkey_preset);
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::Toggle24h => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.use_24h = !g.config.use_24h;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleSeconds => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_seconds = !g.config.show_seconds;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::RestoreTaskbarNow => {
+                                                taskbar::restore_native_taskbar();
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.hide_native_taskbar = false;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::OpacitySlider(rect) => {
+                                                let frac = ((p.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.glass_opacity = 0.50 + frac * 0.45;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::SetSpring(preset) => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.spring_preset = preset;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::SetIconSize(sz) => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.icon_size = sz;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleHoverLabels => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_hover_labels = !g.config.show_hover_labels;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleQuickKill => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.quick_kill_enabled = !g.config.quick_kill_enabled;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleMinimizeOnClick => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.minimize_on_click = !g.config.minimize_on_click;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleZenith => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_zenith = !g.config.show_zenith;
+                                                    zenith_win.set_visible(g.config.show_zenith);
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleHarbor => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_harbor = !g.config.show_harbor;
+                                                    harbor_win.set_visible(g.config.show_harbor);
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleWidget(id) => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    let ew = &mut g.config.enabled_widgets;
+                                                    match id {
+                                                        "clock" => ew.clock = !ew.clock,
+                                                        "music" => ew.music = !ew.music,
+                                                        "timers" => ew.timers = !ew.timers,
+                                                        "system" => ew.system = !ew.system,
+                                                        "notifications" => ew.notifications = !ew.notifications,
+                                                        "shelf" => ew.shelf = !ew.shelf,
+                                                        "chat" => ew.chat = !ew.chat,
+                                                        _ => {}
+                                                    }
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::FocusWeatherCity => {
+                                                harbor_view.active_settings_field = Some(SettingsField::WeatherCity);
+                                            }
+                                            SettingsAction::SaveWeatherCity => {
+                                                let city = harbor_view.weather_city_input.trim().to_string();
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.weather_city = city.clone();
+                                                    let _ = save_config(&g.config);
+                                                }
+                                                let snap_w = Arc::clone(&shared_snap);
+                                                let z_gen_w = Arc::clone(&zenith_gen);
+                                                rt.spawn(async move {
+                                                    let q = (!city.is_empty()).then_some(city.as_str());
+                                                    if let Ok(wx) = get_weather(q).await
+                                                        && let Ok(mut g) = snap_w.lock()
+                                                    {
+                                                        g.weather = Some(Arc::new(wx));
+                                                        z_gen_w.fetch_add(1, Ordering::Release);
+                                                    }
+                                                });
+                                            }
+                                            SettingsAction::FocusCalendarUrl => {
+                                                harbor_view.active_settings_field = Some(SettingsField::CalendarUrl);
+                                            }
+                                            SettingsAction::AddCalendar => {
+                                                let url = harbor_view.calendar_url_input.trim().to_string();
+                                                if !url.is_empty() {
+                                                    harbor_view.calendar_url_input.clear();
+                                                    let idx = snap.config.calendars.len() + 1;
+                                                    let src = horizon_core::calendar::CalendarSource {
+                                                        id: format!("cal-{}", now_epoch_ms()),
+                                                        name: format!("Calendario {}", idx),
+                                                        url,
+                                                        color: "#60A5FA".to_string(),
+                                                    };
+                                                    let sources = if let Ok(mut g) = shared_snap.lock() {
+                                                        g.config.calendars.push(src);
+                                                        let _ = save_config(&g.config);
+                                                        snap.config.calendars = g.config.calendars.clone();
+                                                        g.config.calendars.clone()
+                                                    } else {
+                                                        Vec::new()
+                                                    };
+                                                    let snap_c = Arc::clone(&shared_snap);
+                                                    let z_gen_c = Arc::clone(&zenith_gen);
+                                                    rt.spawn(async move {
+                                                        if let Ok(evs) = fetch_calendar_events(sources).await
+                                                            && let Ok(mut g) = snap_c.lock()
+                                                        {
+                                                            g.calendar_events = Arc::new(evs);
+                                                            z_gen_c.fetch_add(1, Ordering::Release);
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            SettingsAction::SyncCalendars => {
+                                                let sources = snap.config.calendars.clone();
+                                                let snap_c = Arc::clone(&shared_snap);
+                                                let z_gen_c = Arc::clone(&zenith_gen);
+                                                rt.spawn(async move {
+                                                    if let Ok(evs) = fetch_calendar_events(sources).await
+                                                        && let Ok(mut g) = snap_c.lock()
+                                                    {
+                                                        g.calendar_events = Arc::new(evs);
+                                                        z_gen_c.fetch_add(1, Ordering::Release);
+                                                    }
+                                                });
+                                            }
+                                            SettingsAction::TogglePhoneLink => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_phone_link = !g.config.show_phone_link;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleAgyMode => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.agy_mode = if g.config.agy_mode == "deep" { "fast".into() } else { "deep".into() };
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleNotifications => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_notifications = !g.config.show_notifications;
+                                                    set_notifications_enabled(g.config.show_notifications);
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleDnd => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.dnd_enabled = !g.config.dnd_enabled;
+                                                    let _ = set_dnd(g.config.dnd_enabled);
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleHudLyrics => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.hud_lyrics = !g.config.hud_lyrics;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleCallHud => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_call_hud = !g.config.show_call_hud;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::ToggleBluetoothHud => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.show_bluetooth_hud = !g.config.show_bluetooth_hud;
+                                                    let _ = save_config(&g.config);
+                                                }
+                                            }
+                                            SettingsAction::FocusDiscordClientId => {
+                                                harbor_view.active_settings_field = Some(SettingsField::DiscordClientId);
+                                            }
+                                            SettingsAction::FocusDiscordSecret => {
+                                                harbor_view.active_settings_field = Some(SettingsField::DiscordSecret);
+                                            }
+                                            SettingsAction::ConnectDiscord => {
+                                                let cid = harbor_view.discord_client_id_input.trim().to_string();
+                                                let sec = harbor_view.discord_secret_input.trim().to_string();
+                                                harbor_view.discord_secret_input.clear();
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.discord_client_id = cid.clone();
+                                                    g.discord_status = Some("Conectando…".into());
+                                                    let _ = save_config(&g.config);
+                                                }
+                                                let snap_d = Arc::clone(&shared_snap);
+                                                let h_gen_d = Arc::clone(&harbor_gen);
+                                                rt.spawn(async move {
+                                                    let sec_opt = (!sec.is_empty()).then_some(sec.as_str());
+                                                    let msg = match connect_discord_rpc(&cid, sec_opt).await {
+                                                        Ok(r) => format!("Conectado: {}", r.username),
+                                                        Err(e) => format!("Error: {}", e),
+                                                    };
+                                                    if let Ok(mut g) = snap_d.lock() {
+                                                        g.discord_status = Some(msg);
+                                                        h_gen_d.fetch_add(1, Ordering::Release);
+                                                    }
+                                                });
+                                            }
+                                            SettingsAction::DisconnectDiscord => {
+                                                disconnect_discord_rpc();
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.discord_voice = Arc::new(Default::default());
+                                                    g.discord_status = Some("Desconectado".into());
+                                                }
+                                            }
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                        harbor_gen.fetch_add(1, Ordering::Release);
                                     }
                                     HarborAction::MasterMute => {
                                         let _ = toggle_master_mute();
@@ -1068,6 +1719,8 @@ fn run_windows_app() -> Result<(), String> {
                             const VK_RETURN: u32 = 0x0D;
                             const VK_UP: u32 = 0x26;
                             const VK_DOWN: u32 = 0x28;
+                            const VK_O: u32 = 0x4F;
+                            const VK_V: u32 = 0x56;
                             match vk {
                                 VK_ESCAPE => {
                                     harbor_view.close_panel();
@@ -1075,15 +1728,71 @@ fn run_windows_app() -> Result<(), String> {
                                 }
                                 VK_UP => harbor_view.move_selection(-1),
                                 VK_DOWN => harbor_view.move_selection(1),
+                                VK_O if harbor_view.panel == HarborPanel::Launcher
+                                    && horizon_ui::window::is_ctrl_down() =>
+                                {
+                                    if let Some(entry) =
+                                        harbor_view.search_results.get(harbor_view.selected_idx)
+                                        && let SearchEntryKind::App { ref path, .. } = entry.kind
+                                    {
+                                        open_file_location(path);
+                                    }
+                                }
+                                VK_V if harbor_view.panel == HarborPanel::Launcher
+                                    && horizon_ui::window::is_ctrl_down() =>
+                                {
+                                    if let Some(clip) = read_clipboard_text() {
+                                        harbor_view.query.push_str(clip.trim());
+                                        harbor_view.refresh_search(&snap);
+                                    }
+                                }
+                                VK_V if harbor_view.panel == HarborPanel::Settings
+                                    && horizon_ui::window::is_ctrl_down() =>
+                                {
+                                    if let Some(field) = harbor_view.active_settings_field
+                                        && let Some(clip) = read_clipboard_text()
+                                    {
+                                        let target = match field {
+                                            SettingsField::WeatherCity => &mut harbor_view.weather_city_input,
+                                            SettingsField::CalendarUrl => &mut harbor_view.calendar_url_input,
+                                            SettingsField::DiscordClientId => &mut harbor_view.discord_client_id_input,
+                                            SettingsField::DiscordSecret => &mut harbor_view.discord_secret_input,
+                                        };
+                                        target.push_str(clip.trim());
+                                    }
+                                }
                                 VK_RETURN if harbor_view.panel == HarborPanel::Launcher => {
-                                    let admin = horizon_ui::window::is_ctrl_shift_down();
-                                    let entry = harbor_view
-                                        .search_results
-                                        .get(harbor_view.selected_idx)
-                                        .cloned();
-                                    execute_search_entry(entry, admin, &shared_snap);
-                                    harbor_view.close_panel();
-                                    harbor_win.set_activatable(false);
+                                    if let Some(prompt) = harbor_view.agy_prompt_from_query() {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.agy.quick_streaming = true;
+                                            g.agy.quick_reply.clear();
+                                            snap.agy = g.agy.clone();
+                                        }
+                                        let mode = snap.config.agy_mode.clone();
+                                        let model = snap.config.agy_model.clone();
+                                        let outer_tx = agy_tx.clone();
+                                        rt.spawn(async move {
+                                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                                            let fwd = outer_tx.clone();
+                                            tokio::spawn(async move {
+                                                while let Some(ev) = rx.recv().await {
+                                                    let _ = fwd.send((true, ev));
+                                                }
+                                            });
+                                            if let Err(err) = send_prompt(prompt, mode, model, tx).await {
+                                                let _ = outer_tx.send((true, AgyStreamEvent::Error { message: err }));
+                                            }
+                                        });
+                                    } else {
+                                        let admin = horizon_ui::window::is_ctrl_shift_down();
+                                        let entry = harbor_view
+                                            .search_results
+                                            .get(harbor_view.selected_idx)
+                                            .cloned();
+                                        execute_search_entry(entry, admin, &shared_snap);
+                                        harbor_view.close_panel();
+                                        harbor_win.set_activatable(false);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1134,12 +1843,12 @@ fn run_windows_app() -> Result<(), String> {
             || h_peek;
         harbor_win.set_click_through(!h_interactive);
 
-        // Close Audio/Launcher panel cleanly when clicking outside its glass bounds
+        // Close Audio/Launcher/Settings panel or context menu cleanly when clicking outside its glass bounds
         let lbutton_down = is_left_mouse_down();
         if lbutton_down
             && !was_lbutton_down
             && !h_interactive
-            && harbor_view.panel != HarborPanel::None
+            && (harbor_view.panel != HarborPanel::None || harbor_view.context_menu.is_some())
         {
             harbor_view.close_panel();
             harbor_win.set_activatable(false);
@@ -1262,6 +1971,25 @@ fn run_windows_app() -> Result<(), String> {
 
     taskbar::restore_native_taskbar();
     Ok(())
+}
+
+#[cfg(windows)]
+fn persist_agy_chat(messages: &[state::ChatMessage], mode: &str) {
+    let chat = horizon_core::antigravity::SharedAgyChat {
+        version: horizon_core::timers::now_epoch_ms(),
+        conversation_id: None,
+        mode: mode.to_string(),
+        messages: messages
+            .iter()
+            .map(|m| horizon_core::antigravity::SharedAgyMessage {
+                id: String::new(),
+                role: m.role.clone(),
+                text: m.text.clone(),
+                actions: m.actions.iter().map(|a| a.raw.clone()).collect(),
+            })
+            .collect(),
+    };
+    horizon_core::antigravity::save_shared_chat(&chat);
 }
 
 #[cfg(windows)]

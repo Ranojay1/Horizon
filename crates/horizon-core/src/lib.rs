@@ -1,5 +1,7 @@
 pub mod accent;
+pub mod antigravity;
 pub mod audio;
+pub mod autostart;
 pub mod bluetooth;
 pub mod calendar;
 pub mod call;
@@ -9,6 +11,7 @@ pub mod icons;
 pub mod launcher;
 pub mod media;
 pub mod notifications;
+pub mod phone_link;
 pub mod secrets;
 pub mod shelf;
 pub mod sqlite_win;

@@ -19,6 +19,7 @@ pub const CMD_TOGGLE_TASKBAR: u16 = 1004;
 pub const CMD_RESTORE_TASKBAR: u16 = 1005;
 pub const CMD_QUIT: u16 = 1006;
 pub const CMD_TOGGLE_SMART_AUTOHIDE: u16 = 1007;
+pub const CMD_OPEN_SETTINGS: u16 = 1008;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -73,6 +74,7 @@ impl TrayIcon {
                 let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
             };
             append(CMD_OPEN_LAUNCHER, "Abrir Launcher (Alt+Espacio)");
+            append(CMD_OPEN_SETTINGS, "Ajustes de Horizon");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append(CMD_TOGGLE_ZENITH, "Mostrar / Ocultar Zenith");
             append(CMD_TOGGLE_HARBOR, "Mostrar / Ocultar Harbor");
