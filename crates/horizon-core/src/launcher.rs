@@ -739,6 +739,49 @@ pub fn run_system_action(action: &str) -> Result<(), String> {
     }
 }
 
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+                return None;
+            }
+            OpenClipboard(HWND::default()).ok()?;
+            let result = (|| -> Option<String> {
+                let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                let size_bytes = GlobalSize(hmem);
+                if size_bytes < 2 {
+                    return None;
+                }
+                let ptr = GlobalLock(hmem) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let max_u16 = (size_bytes / 2).min(65_536);
+                let slice = std::slice::from_raw_parts(ptr, max_u16);
+                let len = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+                let text = String::from_utf16_lossy(&slice[..len]);
+                let _ = GlobalUnlock(hmem);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {

@@ -36,8 +36,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -125,7 +125,7 @@ pub struct GpuSurface {
     grain_brush: Option<ID2D1BitmapBrush1>,
     specular_stops: Option<ID2D1GradientStopCollection>,
     bitmap_cache: HashMap<String, ID2D1Bitmap1>,
-    format_cache: HashMap<(u8, u32, u8), IDWriteTextFormat>,
+    format_cache: HashMap<(u8, u32, u8, bool), IDWriteTextFormat>,
     width_px: u32,
     height_px: u32,
     dpi_scale: f32,
@@ -747,6 +747,7 @@ impl GpuSurface {
         kind: FontKind,
         size: f32,
         align: TextAlign,
+        wrap: bool,
     ) -> Option<IDWriteTextFormat> {
         let kind_key = match kind {
             FontKind::DisplayBold => 0,
@@ -762,7 +763,7 @@ impl GpuSurface {
             TextAlign::Center => 1,
             TextAlign::Right => 2,
         };
-        let key = (kind_key, size_key, align_key);
+        let key = (kind_key, size_key, align_key, wrap);
         if let Some(fmt) = self.format_cache.get(&key) {
             return Some(fmt.clone());
         }
@@ -797,15 +798,28 @@ impl GpuSurface {
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let trimming = DWRITE_TRIMMING {
-                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                delimiter: 0,
-                delimiterCount: 0,
-            };
-            if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
-                let _ = fmt.SetTrimming(&trimming, &ellipsis);
+            let _ = fmt.SetParagraphAlignment(if wrap {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            });
+            let _ = fmt.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+            if !wrap {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                    let _ = fmt.SetTrimming(&trimming, &ellipsis);
+                }
+            }
+            if self.format_cache.len() >= 96 {
+                self.format_cache.clear();
             }
             self.format_cache.insert(key, fmt.clone());
             Some(fmt)
@@ -824,7 +838,7 @@ impl GpuSurface {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
-        let Some(fmt) = self.get_text_format(kind, size, align) else {
+        let Some(fmt) = self.get_text_format(kind, size, align, false) else {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -854,7 +868,7 @@ impl GpuSurface {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
-        let Some(fmt) = self.get_text_format(kind, size, align) else {
+        let Some(fmt) = self.get_text_format(kind, size, align, false) else {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -873,12 +887,41 @@ impl GpuSurface {
         }
     }
 
-    pub fn draw_bgra_bitmap(&mut self, key: &str, bmp: &BgraBitmap, dest: Rect, opacity: f32) {
+    pub fn draw_text_wrapped(
+        &mut self,
+        text: &str,
+        rect: Rect,
+        size: f32,
+        color: Color,
+        kind: FontKind,
+        align: TextAlign,
+    ) {
+        if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Some(fmt) = self.get_text_format(kind, size, align, true) else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            self.brush.SetColor(&to_d2d_color(color));
+            self.dc.DrawText(
+                &wide,
+                &fmt,
+                &to_d2d_rect(rect),
+                &self.brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn ensure_bitmap_uploaded(&mut self, key: &str, bmp: &BgraBitmap) -> Option<ID2D1Bitmap1> {
         if bmp.width == 0
             || bmp.height == 0
             || bmp.pixels.len() < (bmp.width * bmp.height * 4) as usize
         {
-            return;
+            return None;
         }
         if !self.bitmap_cache.contains_key(key) {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -900,23 +943,71 @@ impl GpuSurface {
                     .CreateBitmap(size, Some(bmp.pixels.as_ptr() as *const _), pitch, &props)
             };
             if let Ok(d2d_bmp) = created {
-                if self.bitmap_cache.len() >= 128 {
+                if self.bitmap_cache.len() >= 192 {
                     self.bitmap_cache.clear();
                 }
                 self.bitmap_cache.insert(key.to_string(), d2d_bmp);
             }
         }
-        if let Some(d2d_bmp) = self.bitmap_cache.get(key) {
-            unsafe {
-                self.dc.DrawBitmap(
-                    d2d_bmp,
-                    Some(&to_d2d_rect(dest)),
-                    opacity.clamp(0.0, 1.0),
-                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    None,
-                    None,
-                );
-            }
+        self.bitmap_cache.get(key).cloned()
+    }
+
+    pub fn draw_bgra_bitmap(&mut self, key: &str, bmp: &BgraBitmap, dest: Rect, opacity: f32) {
+        let Some(d2d_bmp) = self.ensure_bitmap_uploaded(key, bmp) else {
+            return;
+        };
+        unsafe {
+            self.dc.DrawBitmap(
+                &d2d_bmp,
+                Some(&to_d2d_rect(dest)),
+                opacity.clamp(0.0, 1.0),
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+    }
+
+    pub fn draw_bgra_bitmap_rounded(
+        &mut self,
+        key: &str,
+        bmp: &BgraBitmap,
+        dest: Rect,
+        radius: f32,
+        opacity: f32,
+    ) {
+        let Some(d2d_bmp) = self.ensure_bitmap_uploaded(key, bmp) else {
+            return;
+        };
+        let sx = dest.w / bmp.width.max(1) as f32;
+        let sy = dest.h / bmp.height.max(1) as f32;
+        let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode:
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        };
+        unsafe {
+            let Ok(brush) = self.dc.CreateBitmapBrush(&d2d_bmp, Some(&bb_props), None) else {
+                self.draw_bgra_bitmap(key, bmp, dest, opacity);
+                return;
+            };
+            brush.SetOpacity(opacity.clamp(0.0, 1.0));
+            let transform = windows::Foundation::Numerics::Matrix3x2 {
+                M11: sx,
+                M12: 0.0,
+                M21: 0.0,
+                M22: sy,
+                M31: dest.x,
+                M32: dest.y,
+            };
+            brush.SetTransform(&transform);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(dest),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &brush);
         }
     }
 }

@@ -1,5 +1,7 @@
 pub mod accent;
 pub mod audio;
+pub mod bluetooth;
+pub mod calendar;
 pub mod hotkey;
 pub mod icons;
 pub mod launcher;
@@ -8,5 +10,7 @@ pub mod secrets;
 pub mod storage;
 pub mod system_stats;
 pub mod taskbar;
+pub mod timers;
 pub mod watchdog;
+pub mod wic;
 pub mod windows_mgr;

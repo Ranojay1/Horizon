@@ -1,0 +1,928 @@
+use crate::state::AppSnapshot;
+use crate::zenith_view::{ZenithAction, ZenithView};
+use chrono::{Datelike, Local, NaiveDate};
+use horizon_core::calendar::upcoming_events_for_today;
+use horizon_core::icons;
+use horizon_core::media::active_lyric_index;
+use horizon_core::system_stats::weather_description_es;
+use horizon_core::timers::{TimerMode, TimerStatus, format_hms, format_stopwatch_ms};
+use horizon_ui::color::Color;
+use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
+use horizon_ui::geom::Rect;
+use horizon_ui::icons_vec::{VectorIcon, draw_vector_icon};
+
+fn weather_icon(code: u32) -> VectorIcon {
+    match code {
+        0..=1 => VectorIcon::WeatherSun,
+        51..=67 | 80..=99 => VectorIcon::WeatherRain,
+        _ => VectorIcon::WeatherCloud,
+    }
+}
+
+fn bt_icon(kind: &str) -> VectorIcon {
+    match kind {
+        "earbuds" | "headphones" => VectorIcon::Headphones,
+        "gamepad" => VectorIcon::Gamepad,
+        _ => VectorIcon::Bluetooth,
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    let total = secs.max(0.0) as u32;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+pub fn render_clock_tab(
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+    hhmm: &str,
+    sec_str: &str,
+) {
+    let now = Local::now();
+
+    // Left column: Apple HIG display clock + Spanish date
+    gpu.draw_text(
+        hhmm,
+        Rect::new(body.x, body.y - 2.0, 148.0, 50.0),
+        40.0,
+        Color::TEXT_PRIMARY.with_alpha(a),
+        FontKind::DisplaySemiBold,
+        TextAlign::Left,
+    );
+    if snap.config.show_seconds {
+        gpu.draw_text(
+            sec_str,
+            Rect::new(body.x + 124.0, body.y + 13.0, 52.0, 28.0),
+            16.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Mono,
+            TextAlign::Left,
+        );
+    }
+
+    let day_name = match now.weekday() {
+        chrono::Weekday::Mon => "Lunes",
+        chrono::Weekday::Tue => "Martes",
+        chrono::Weekday::Wed => "Miércoles",
+        chrono::Weekday::Thu => "Jueves",
+        chrono::Weekday::Fri => "Viernes",
+        chrono::Weekday::Sat => "Sábado",
+        chrono::Weekday::Sun => "Domingo",
+    };
+    let month_name = match now.month() {
+        1 => "enero",
+        2 => "febrero",
+        3 => "marzo",
+        4 => "abril",
+        5 => "mayo",
+        6 => "junio",
+        7 => "julio",
+        8 => "agosto",
+        9 => "septiembre",
+        10 => "octubre",
+        11 => "noviembre",
+        _ => "diciembre",
+    };
+    gpu.draw_text(
+        &format!("{} {} de {}", day_name, now.day(), month_name),
+        Rect::new(body.x, body.y + 46.0, 228.0, 20.0),
+        12.5,
+        Color::TEXT_SECONDARY.with_alpha(a),
+        FontKind::Body,
+        TextAlign::Left,
+    );
+
+    // Subtle weather summary on right side
+    let div_x = body.x + 252.0;
+    gpu.draw_hairline_v(div_x, body.y + 4.0, body.y + 64.0);
+
+    let wx_x = div_x + 16.0;
+    let wx_w = body.right() - wx_x;
+    if let Some(ref wdata) = snap.weather {
+        draw_vector_icon(
+            gpu,
+            weather_icon(wdata.weather_code),
+            Rect::new(wx_x, body.y + 8.0, 22.0, 22.0),
+            Color::TEXT_SECONDARY.with_alpha(a),
+        );
+        gpu.draw_text(
+            &format!("{:.0}°", wdata.temp_c),
+            Rect::new(wx_x + 28.0, body.y, 76.0, 38.0),
+            28.0,
+            Color::TEXT_PRIMARY.with_alpha(a),
+            FontKind::DisplaySemiBold,
+            TextAlign::Left,
+        );
+        gpu.draw_text(
+            &wdata.city,
+            Rect::new(wx_x, body.y + 36.0, wx_w, 16.0),
+            11.5,
+            Color::TEXT_PRIMARY.with_alpha(0.86 * a),
+            FontKind::BodyMedium,
+            TextAlign::Left,
+        );
+        gpu.draw_text(
+            weather_description_es(wdata.weather_code),
+            Rect::new(wx_x, body.y + 51.0, wx_w, 15.0),
+            10.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Left,
+        );
+    } else {
+        gpu.draw_text(
+            "Clima no disponible",
+            Rect::new(wx_x, body.y + 20.0, wx_w, 22.0),
+            11.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Left,
+        );
+    }
+
+    // Agenda section (upcoming ICS events for next 7 days)
+    let agenda_top = body.y + 82.0;
+    gpu.draw_hairline_h(body.x, body.right(), agenda_top);
+
+    draw_vector_icon(
+        gpu,
+        VectorIcon::Calendar,
+        Rect::new(body.x, agenda_top + 11.0, 14.0, 14.0),
+        Color::TEXT_MUTED.with_alpha(a),
+    );
+    gpu.draw_text(
+        "Próximos eventos",
+        Rect::new(body.x + 20.0, agenda_top + 9.0, 180.0, 18.0),
+        11.0,
+        Color::TEXT_MUTED.with_alpha(a),
+        FontKind::BodyMedium,
+        TextAlign::Left,
+    );
+
+    let upcoming = upcoming_events_for_today(&snap.calendar_events, 4);
+    let mut ey = agenda_top + 34.0;
+    if upcoming.is_empty() {
+        let msg = if snap.config.calendars.is_empty() {
+            "Añade un calendario .ics en Ajustes para ver tu agenda"
+        } else {
+            "Sin eventos próximos en los siguientes 7 días"
+        };
+        gpu.draw_text(
+            msg,
+            Rect::new(body.x, ey + 18.0, body.w, 24.0),
+            11.5,
+            Color::TEXT_MUTED.with_alpha(0.85 * a),
+            FontKind::Body,
+            TextAlign::Center,
+        );
+    } else {
+        let today = now.date_naive();
+        for ev in upcoming {
+            if ey + 26.0 > body.bottom() - 2.0 {
+                break;
+            }
+            let dot_col = Color::from_hex(&ev.color)
+                .unwrap_or(Color::from_rgb_f32(snap.accent.rgb, 1.0))
+                .with_alpha(a);
+            gpu.fill_circle(body.x + 5.0, ey + 11.0, 3.2, dot_col);
+
+            let date_label = if let Ok(d) = NaiveDate::parse_from_str(&ev.date, "%Y-%m-%d") {
+                if d == today {
+                    "Hoy".to_string()
+                } else if d == today + chrono::Duration::days(1) {
+                    "Mañana".to_string()
+                } else {
+                    format!("{:02}/{:02}", d.day(), d.month())
+                }
+            } else {
+                ev.date.clone()
+            };
+            let time_label = if ev.all_day {
+                format!("{} · Todo el día", date_label)
+            } else if let Some(ref st) = ev.start_time {
+                format!("{} · {}", date_label, st)
+            } else {
+                date_label
+            };
+
+            gpu.draw_text(
+                &ev.title,
+                Rect::new(body.x + 16.0, ey, body.w - 138.0, 22.0),
+                12.0,
+                Color::TEXT_PRIMARY.with_alpha(0.92 * a),
+                FontKind::BodyMedium,
+                TextAlign::Left,
+            );
+            gpu.draw_text(
+                &time_label,
+                Rect::new(body.right() - 118.0, ey, 118.0, 22.0),
+                10.5,
+                Color::TEXT_MUTED.with_alpha(a),
+                FontKind::Mono,
+                TextAlign::Right,
+            );
+            ey += 26.0;
+        }
+    }
+}
+
+pub fn render_music_tab(
+    view: &mut ZenithView,
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+) {
+    if !snap.media.has_session {
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Music,
+            Rect::new(body.center_x() - 14.0, body.center_y() - 28.0, 28.0, 28.0),
+            Color::TEXT_MUTED.with_alpha(0.65 * a),
+        );
+        gpu.draw_text(
+            "Nada en reproducción",
+            Rect::new(body.x, body.center_y() + 8.0, body.w, 22.0),
+            12.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Center,
+        );
+        return;
+    }
+
+    let art_sz = 64.0;
+    let art_rect = Rect::new(body.x, body.y + 2.0, art_sz, art_sz);
+    let art_drawn = snap
+        .media
+        .art_key
+        .as_deref()
+        .and_then(icons::get_cached_icon)
+        .map(|bmp| {
+            let key = snap.media.art_key.as_deref().unwrap_or_default();
+            gpu.draw_bgra_bitmap_rounded(key, &bmp, art_rect, 11.0, a);
+        })
+        .is_some();
+    if !art_drawn {
+        gpu.fill_rounded_rect(art_rect, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Music,
+            art_rect.inset(20.0),
+            Color::TEXT_MUTED.with_alpha(a),
+        );
+    }
+
+    let info_x = art_rect.right() + 14.0;
+    let info_w = body.right() - info_x;
+    gpu.draw_text_top(
+        &snap.media.title,
+        Rect::new(info_x, body.y + 2.0, info_w, 24.0),
+        16.5,
+        Color::TEXT_PRIMARY.with_alpha(a),
+        FontKind::DisplaySemiBold,
+        TextAlign::Left,
+    );
+    let sub = if snap.media.album.is_empty() {
+        snap.media.artist.clone()
+    } else {
+        format!("{} · {}", snap.media.artist, snap.media.album)
+    };
+    gpu.draw_text_top(
+        &sub,
+        Rect::new(info_x, body.y + 26.0, info_w, 18.0),
+        11.5,
+        Color::TEXT_SECONDARY.with_alpha(a),
+        FontKind::Body,
+        TextAlign::Left,
+    );
+
+    // Compact transport buttons aligned inside header row
+    let btn_y = body.y + 48.0;
+    let btns = [
+        (
+            Rect::new(info_x, btn_y - 4.0, 26.0, 26.0),
+            ZenithAction::MediaPrev,
+            VectorIcon::Prev,
+            false,
+        ),
+        (
+            Rect::new(info_x + 32.0, btn_y - 6.0, 30.0, 30.0),
+            ZenithAction::MediaPlayPause,
+            if snap.media.is_playing {
+                VectorIcon::Pause
+            } else {
+                VectorIcon::Play
+            },
+            true,
+        ),
+        (
+            Rect::new(info_x + 68.0, btn_y - 4.0, 26.0, 26.0),
+            ZenithAction::MediaNext,
+            VectorIcon::Next,
+            false,
+        ),
+    ];
+    for (r, act, icon, is_main) in btns {
+        let hovered = view.hover == Some(act);
+        let sc = if view.pressed == Some(act) {
+            view.press_scale.value
+        } else {
+            1.0
+        };
+        let bg = if is_main {
+            Color::TEXT_PRIMARY.with_alpha(if hovered { a } else { 0.92 * a })
+        } else if hovered {
+            Color::rgba(1.0, 1.0, 1.0, 0.14 * a)
+        } else {
+            Color::rgba(1.0, 1.0, 1.0, 0.05 * a)
+        };
+        gpu.fill_circle(r.center_x(), r.center_y(), r.w * 0.5 * sc, bg);
+        let fg = if is_main {
+            Color::GLASS_BASE.with_alpha(a)
+        } else {
+            Color::TEXT_PRIMARY.with_alpha(if hovered { a } else { 0.80 * a })
+        };
+        draw_vector_icon(gpu, icon, r.inset(if is_main { 8.0 } else { 6.5 }), fg);
+        view.hit_map.push(r, act);
+    }
+
+    // Interactive seek scrubber track
+    let scrub_y = body.y + 82.0;
+    let frac = if snap.media.duration_secs > 0.1 {
+        (snap.media.position_secs / snap.media.duration_secs) as f32
+    } else {
+        0.0
+    };
+    let scrub_hit = Rect::new(body.x, scrub_y - 6.0, body.w, 16.0);
+    let track = Rect::new(body.x, scrub_y, body.w, 3.5);
+    gpu.fill_rounded_rect(track, 1.75, Color::rgba(1.0, 1.0, 1.0, 0.13 * a));
+    let fill_w = track.w * frac.clamp(0.0, 1.0);
+    if fill_w > 1.0 {
+        let col = snap
+            .media
+            .accent_rgb
+            .map(|rgb| Color::from_rgb_f32(rgb, 0.96 * a))
+            .unwrap_or_else(|| Color::TEXT_PRIMARY.with_alpha(0.92 * a));
+        gpu.fill_rounded_rect(Rect::new(track.x, track.y, fill_w, track.h), 1.75, col);
+        gpu.fill_circle(track.x + fill_w, track.center_y(), 4.5, Color::TEXT_PRIMARY.with_alpha(a));
+    }
+    view.last_scrubber_rect = Some(scrub_hit);
+    view.hit_map.push(scrub_hit, ZenithAction::MediaSeek);
+
+    gpu.draw_text(
+        &fmt_time(snap.media.position_secs),
+        Rect::new(body.x, scrub_y + 7.0, 56.0, 14.0),
+        10.0,
+        Color::TEXT_MUTED.with_alpha(a),
+        FontKind::Mono,
+        TextAlign::Left,
+    );
+    gpu.draw_text(
+        &fmt_time(snap.media.duration_secs),
+        Rect::new(body.right() - 56.0, scrub_y + 7.0, 56.0, 14.0),
+        10.0,
+        Color::TEXT_MUTED.with_alpha(a),
+        FontKind::Mono,
+        TextAlign::Right,
+    );
+
+    // Synced / plain lyrics panel
+    let lyr_top = body.y + 108.0;
+    gpu.draw_hairline_h(body.x, body.right(), lyr_top);
+    let lyr_area = Rect::new(
+        body.x,
+        lyr_top + 8.0,
+        body.w,
+        (body.bottom() - lyr_top - 10.0).max(20.0),
+    );
+
+    if !snap.lyrics.lines.is_empty() {
+        let lines = &snap.lyrics.lines;
+        let active_idx = active_lyric_index(lines, snap.media.position_secs).unwrap_or(0);
+        let row_h = 22.0;
+        let visible_rows = (lyr_area.h / row_h).floor() as usize;
+        let half = visible_rows / 2;
+        let start = active_idx.saturating_sub(half);
+        for slot in 0..visible_rows.max(1) {
+            let idx = start + slot;
+            let Some(line) = lines.get(idx) else {
+                break;
+            };
+            let dist = idx.abs_diff(active_idx);
+            let is_cur = dist == 0;
+            let alpha_mult = match dist {
+                0 => 1.0,
+                1 => 0.56,
+                2 => 0.34,
+                _ => 0.20,
+            };
+            let r = Rect::new(lyr_area.x, lyr_area.y + slot as f32 * row_h, lyr_area.w, row_h);
+            gpu.draw_text(
+                &line.text,
+                r,
+                if is_cur { 13.0 } else { 11.5 },
+                Color::TEXT_PRIMARY.with_alpha(alpha_mult * a),
+                if is_cur {
+                    FontKind::BodySemiBold
+                } else {
+                    FontKind::Body
+                },
+                TextAlign::Center,
+            );
+        }
+    } else if !snap.lyrics.plain.is_empty() {
+        let row_h = 19.0;
+        let max_rows = (lyr_area.h / row_h).floor() as usize;
+        for (slot, line) in snap.lyrics.plain.iter().take(max_rows.max(1)).enumerate() {
+            let r = Rect::new(lyr_area.x, lyr_area.y + slot as f32 * row_h, lyr_area.w, row_h);
+            gpu.draw_text(
+                line,
+                r,
+                11.0,
+                Color::TEXT_SECONDARY.with_alpha(0.75 * a),
+                FontKind::Body,
+                TextAlign::Center,
+            );
+        }
+    } else {
+        gpu.draw_text(
+            "Letras sincronizadas no disponibles para esta pista",
+            lyr_area,
+            11.0,
+            Color::TEXT_MUTED.with_alpha(0.8 * a),
+            FontKind::Body,
+            TextAlign::Center,
+        );
+    }
+}
+
+pub fn render_timers_tab(
+    view: &mut ZenithView,
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+) {
+    let t = &snap.timer;
+    let sw_mode = t.mode == TimerMode::Stopwatch;
+
+    // Segmented mode toggle: Cuenta atrás | Cronómetro
+    let seg_w = 216.0;
+    let seg_h = 26.0;
+    let seg_x = body.center_x() - seg_w * 0.5;
+    let seg_rect = Rect::new(seg_x, body.y, seg_w, seg_h);
+    gpu.fill_rounded_rect(seg_rect, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.06 * a));
+
+    let left_seg = Rect::new(seg_x + 2.0, body.y + 2.0, seg_w * 0.5 - 2.0, seg_h - 4.0);
+    let right_seg = Rect::new(seg_x + seg_w * 0.5, body.y + 2.0, seg_w * 0.5 - 2.0, seg_h - 4.0);
+    gpu.fill_rounded_rect(
+        if sw_mode { right_seg } else { left_seg },
+        11.0,
+        Color::rgba(1.0, 1.0, 1.0, 0.16 * a),
+    );
+    gpu.draw_text(
+        "Cuenta atrás",
+        left_seg,
+        11.0,
+        if !sw_mode {
+            Color::TEXT_PRIMARY.with_alpha(a)
+        } else {
+            Color::TEXT_MUTED.with_alpha(a)
+        },
+        FontKind::BodyMedium,
+        TextAlign::Center,
+    );
+    gpu.draw_text(
+        "Cronómetro",
+        right_seg,
+        11.0,
+        if sw_mode {
+            Color::TEXT_PRIMARY.with_alpha(a)
+        } else {
+            Color::TEXT_MUTED.with_alpha(a)
+        },
+        FontKind::BodyMedium,
+        TextAlign::Center,
+    );
+    view.hit_map.push(left_seg, ZenithAction::TimerSetMode(TimerMode::Countdown));
+    view.hit_map.push(right_seg, ZenithAction::TimerSetMode(TimerMode::Stopwatch));
+
+    if !sw_mode {
+        let secs = t.remaining_ms.div_ceil(1000);
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        let editable = t.status != TimerStatus::Running;
+
+        // H · M · S unit columns
+        let col_w = 72.0;
+        let col_gap = 14.0;
+        let total_w = col_w * 3.0 + col_gap * 2.0;
+        let start_x = body.center_x() - total_w * 0.5;
+        let digits_y = body.y + 42.0;
+
+        for (i, (unit, val, lbl)) in [('h', h, "H"), ('m', m, "M"), ('s', s, "S")]
+            .into_iter()
+            .enumerate()
+        {
+            let cx = start_x + i as f32 * (col_w + col_gap);
+            let card = Rect::new(cx, digits_y, col_w, 66.0);
+            gpu.fill_rounded_rect(card, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.05 * a));
+            gpu.draw_text(
+                &format!("{:02}", val),
+                Rect::new(cx, digits_y + 6.0, col_w, 40.0),
+                30.0,
+                if t.status == TimerStatus::Finished {
+                    Color::OK.with_alpha(a)
+                } else {
+                    Color::TEXT_PRIMARY.with_alpha(a)
+                },
+                FontKind::DisplaySemiBold,
+                TextAlign::Center,
+            );
+            gpu.draw_text(
+                lbl,
+                Rect::new(cx, digits_y + 46.0, col_w, 14.0),
+                9.5,
+                Color::TEXT_MUTED.with_alpha(a),
+                FontKind::Mono,
+                TextAlign::Center,
+            );
+
+            if editable {
+                let plus_r = Rect::new(cx + col_w - 20.0, digits_y + 4.0, 16.0, 16.0);
+                let minus_r = Rect::new(cx + 4.0, digits_y + 4.0, 16.0, 16.0);
+                draw_vector_icon(gpu, VectorIcon::Plus, plus_r.inset(3.0), Color::TEXT_MUTED.with_alpha(a));
+                draw_vector_icon(gpu, VectorIcon::Minus, minus_r.inset(3.0), Color::TEXT_MUTED.with_alpha(a));
+                view.hit_map.push(plus_r, ZenithAction::TimerAdjust(unit, 1));
+                view.hit_map.push(minus_r, ZenithAction::TimerAdjust(unit, -1));
+            }
+        }
+
+        // Progress bar
+        let bar = Rect::new(body.x + 28.0, digits_y + 78.0, body.w - 56.0, 3.0);
+        gpu.fill_rounded_rect(bar, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.10 * a));
+        let p = t.progress_fraction();
+        if p > 0.005 {
+            gpu.fill_rounded_rect(
+                Rect::new(bar.x, bar.y, bar.w * p, bar.h),
+                1.5,
+                Color::from_rgb_f32(snap.accent.rgb, 0.92 * a),
+            );
+        }
+
+        // Presets row
+        let preset_y = digits_y + 92.0;
+        let pw = 56.0;
+        let pgap = 8.0;
+        let pcount = t.presets.len().min(4);
+        let ptotal = pcount as f32 * pw + pcount.saturating_sub(1) as f32 * pgap;
+        let mut px = body.center_x() - ptotal * 0.5;
+        for preset in t.presets.iter().take(4) {
+            let pr = Rect::new(px, preset_y, pw, 24.0);
+            let hovered = view.hover == Some(ZenithAction::TimerPreset(preset.seconds));
+            gpu.fill_rounded_rect(
+                pr,
+                12.0,
+                Color::rgba(1.0, 1.0, 1.0, if hovered { 0.16 * a } else { 0.07 * a }),
+            );
+            gpu.draw_text(
+                &preset.label,
+                pr,
+                11.0,
+                Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+                FontKind::Mono,
+                TextAlign::Center,
+            );
+            view.hit_map.push(pr, ZenithAction::TimerPreset(preset.seconds));
+            px += pw + pgap;
+        }
+
+        // Primary controls: Reset | Play/Pause
+        let ctrl_y = body.bottom() - 40.0;
+        let play_r = Rect::new(body.center_x() - 22.0, ctrl_y, 44.0, 40.0);
+        gpu.fill_rounded_rect(play_r, 20.0, Color::TEXT_PRIMARY.with_alpha(0.94 * a));
+        draw_vector_icon(
+            gpu,
+            if t.status == TimerStatus::Running {
+                VectorIcon::Pause
+            } else {
+                VectorIcon::Play
+            },
+            play_r.inset(11.0),
+            Color::GLASS_BASE.with_alpha(a),
+        );
+        view.hit_map.push(play_r, ZenithAction::TimerToggle);
+
+        let reset_r = Rect::new(body.center_x() + 34.0, ctrl_y + 4.0, 32.0, 32.0);
+        gpu.fill_circle(
+            reset_r.center_x(),
+            reset_r.center_y(),
+            16.0,
+            Color::rgba(1.0, 1.0, 1.0, 0.08 * a),
+        );
+        draw_vector_icon(
+            gpu,
+            VectorIcon::RotateCcw,
+            reset_r.inset(8.0),
+            Color::TEXT_SECONDARY.with_alpha(a),
+        );
+        view.hit_map.push(reset_r, ZenithAction::TimerReset);
+
+        if t.status == TimerStatus::Finished {
+            gpu.draw_text(
+                "¡Tiempo cumplido!",
+                Rect::new(body.x, ctrl_y + 8.0, 160.0, 24.0),
+                11.5,
+                Color::OK.with_alpha(a),
+                FontKind::BodyMedium,
+                TextAlign::Left,
+            );
+        }
+    } else {
+        // Stopwatch mode
+        gpu.draw_text(
+            &format_stopwatch_ms(t.stopwatch.elapsed_ms),
+            Rect::new(body.x, body.y + 42.0, body.w, 48.0),
+            36.0,
+            Color::TEXT_PRIMARY.with_alpha(a),
+            FontKind::DisplaySemiBold,
+            TextAlign::Center,
+        );
+
+        let ctrl_y = body.y + 98.0;
+        let toggle_r = Rect::new(body.center_x() - 22.0, ctrl_y, 44.0, 36.0);
+        gpu.fill_rounded_rect(toggle_r, 18.0, Color::TEXT_PRIMARY.with_alpha(0.94 * a));
+        draw_vector_icon(
+            gpu,
+            if t.stopwatch.running {
+                VectorIcon::Pause
+            } else {
+                VectorIcon::Play
+            },
+            toggle_r.inset(9.5),
+            Color::GLASS_BASE.with_alpha(a),
+        );
+        view.hit_map.push(toggle_r, ZenithAction::StopwatchToggle);
+
+        let lap_r = Rect::new(body.center_x() - 68.0, ctrl_y + 2.0, 32.0, 32.0);
+        gpu.fill_circle(
+            lap_r.center_x(),
+            lap_r.center_y(),
+            16.0,
+            Color::rgba(1.0, 1.0, 1.0, 0.08 * a),
+        );
+        draw_vector_icon(gpu, VectorIcon::Flag, lap_r.inset(8.0), Color::TEXT_SECONDARY.with_alpha(a));
+        view.hit_map.push(lap_r, ZenithAction::StopwatchLap);
+
+        let reset_r = Rect::new(body.center_x() + 36.0, ctrl_y + 2.0, 32.0, 32.0);
+        gpu.fill_circle(
+            reset_r.center_x(),
+            reset_r.center_y(),
+            16.0,
+            Color::rgba(1.0, 1.0, 1.0, 0.08 * a),
+        );
+        draw_vector_icon(
+            gpu,
+            VectorIcon::RotateCcw,
+            reset_r.inset(8.0),
+            Color::TEXT_SECONDARY.with_alpha(a),
+        );
+        view.hit_map.push(reset_r, ZenithAction::StopwatchReset);
+
+        let mut ly = body.y + 148.0;
+        gpu.draw_hairline_h(body.x + 24.0, body.right() - 24.0, ly - 6.0);
+        let total_laps = t.stopwatch.laps.len();
+        for (i, lap_ms) in t.stopwatch.laps.iter().take(4).enumerate() {
+            if ly + 18.0 > body.bottom() {
+                break;
+            }
+            gpu.draw_text(
+                &format!("Vuelta {}", total_laps - i),
+                Rect::new(body.x + 36.0, ly, 120.0, 18.0),
+                11.0,
+                Color::TEXT_MUTED.with_alpha(a),
+                FontKind::Body,
+                TextAlign::Left,
+            );
+            gpu.draw_text(
+                &format_stopwatch_ms(*lap_ms),
+                Rect::new(body.right() - 160.0, ly, 124.0, 18.0),
+                11.0,
+                Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+                FontKind::Mono,
+                TextAlign::Right,
+            );
+            ly += 20.0;
+        }
+    }
+}
+
+pub fn render_system_tab(
+    view: &ZenithView,
+    gpu: &mut GpuSurface,
+    snap: &AppSnapshot,
+    body: Rect,
+    a: f32,
+) {
+    // Detailed weather header
+    if let Some(ref wdata) = snap.weather {
+        draw_vector_icon(
+            gpu,
+            weather_icon(wdata.weather_code),
+            Rect::new(body.x, body.y + 6.0, 26.0, 26.0),
+            Color::TEXT_PRIMARY.with_alpha(a),
+        );
+        gpu.draw_text(
+            &format!("{:.0}°C", wdata.temp_c),
+            Rect::new(body.x + 34.0, body.y, 92.0, 36.0),
+            26.0,
+            Color::TEXT_PRIMARY.with_alpha(a),
+            FontKind::DisplaySemiBold,
+            TextAlign::Left,
+        );
+        gpu.draw_text(
+            &format!("{} · {}", wdata.city, weather_description_es(wdata.weather_code)),
+            Rect::new(body.x + 122.0, body.y + 2.0, body.w - 122.0, 18.0),
+            12.0,
+            Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+            FontKind::BodyMedium,
+            TextAlign::Right,
+        );
+        gpu.draw_text(
+            &format!(
+                "Sensación {:.0}° · {:.0}–{:.0}° · Viento {:.0} km/h",
+                wdata.feels_like_c, wdata.min_c, wdata.max_c, wdata.wind_kmh
+            ),
+            Rect::new(body.x + 122.0, body.y + 20.0, body.w - 122.0, 16.0),
+            10.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Mono,
+            TextAlign::Right,
+        );
+    } else {
+        gpu.draw_text(
+            "Previsión meteorológica no cargada",
+            Rect::new(body.x, body.y + 8.0, body.w, 22.0),
+            12.0,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Body,
+            TextAlign::Left,
+        );
+    }
+
+    let metrics_top = body.y + 52.0;
+    gpu.draw_hairline_h(body.x, body.right(), metrics_top);
+
+    let rows = [
+        (
+            "CPU",
+            view.cpu_anim.value,
+            format!("{}%", snap.stats.cpu_percent),
+        ),
+        (
+            "RAM",
+            view.ram_anim.value,
+            format!(
+                "{:.1} / {:.1} GB",
+                snap.stats.ram_used_gb, snap.stats.ram_total_gb
+            ),
+        ),
+    ];
+    for (i, (label, pct_f, detail)) in rows.iter().enumerate() {
+        let row_y = metrics_top + 14.0 + i as f32 * 28.0;
+        gpu.draw_text(
+            label,
+            Rect::new(body.x, row_y, 40.0, 18.0),
+            11.0,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::Mono,
+            TextAlign::Left,
+        );
+        let track = Rect::new(body.x + 48.0, row_y + 7.5, body.w - 160.0, 3.5);
+        gpu.fill_rounded_rect(track, 1.75, Color::rgba(1.0, 1.0, 1.0, 0.11 * a));
+        let fill_w = track.w * (*pct_f / 100.0).clamp(0.0, 1.0);
+        if fill_w > 1.0 {
+            gpu.fill_rounded_rect(
+                Rect::new(track.x, track.y, fill_w, track.h),
+                1.75,
+                Color::TEXT_PRIMARY.with_alpha(0.86 * a),
+            );
+        }
+        gpu.draw_text(
+            detail,
+            Rect::new(body.right() - 104.0, row_y, 104.0, 18.0),
+            11.0,
+            Color::TEXT_SECONDARY.with_alpha(a),
+            FontKind::Mono,
+            TextAlign::Right,
+        );
+    }
+
+    // Battery + Bluetooth devices section
+    let bt_top = metrics_top + 78.0;
+    gpu.draw_hairline_h(body.x, body.right(), bt_top);
+    let mut dy = bt_top + 12.0;
+
+    if snap.power.has_battery {
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Battery {
+                percent: snap.power.percent,
+                charging: snap.power.charging,
+            },
+            Rect::new(body.x, dy, 18.0, 18.0),
+            Color::TEXT_SECONDARY.with_alpha(a),
+        );
+        let bat_txt = if snap.power.charging {
+            format!("Batería PC · {}% · Cargando", snap.power.percent)
+        } else {
+            format!("Batería PC · {}%", snap.power.percent)
+        };
+        gpu.draw_text(
+            &bat_txt,
+            Rect::new(body.x + 24.0, dy, 260.0, 18.0),
+            11.0,
+            Color::TEXT_SECONDARY.with_alpha(a),
+            FontKind::Mono,
+            TextAlign::Left,
+        );
+        dy += 26.0;
+    }
+
+    if snap.config.show_bluetooth_hud {
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Bluetooth,
+            Rect::new(body.x, dy + 1.0, 14.0, 14.0),
+            Color::TEXT_MUTED.with_alpha(a),
+        );
+        gpu.draw_text(
+            "Periféricos Bluetooth",
+            Rect::new(body.x + 20.0, dy - 1.0, 180.0, 18.0),
+            10.5,
+            Color::TEXT_MUTED.with_alpha(a),
+            FontKind::BodyMedium,
+            TextAlign::Left,
+        );
+        dy += 22.0;
+
+        if snap.bluetooth.is_empty() {
+            gpu.draw_text(
+                "Sin dispositivos Bluetooth con batería detectados",
+                Rect::new(body.x, dy, body.w, 20.0),
+                11.0,
+                Color::TEXT_MUTED.with_alpha(0.78 * a),
+                FontKind::Body,
+                TextAlign::Left,
+            );
+        } else {
+            for dev in snap.bluetooth.iter().take(3) {
+                if dy + 22.0 > body.bottom() {
+                    break;
+                }
+                draw_vector_icon(
+                    gpu,
+                    bt_icon(&dev.kind),
+                    Rect::new(body.x + 2.0, dy + 3.0, 15.0, 15.0),
+                    Color::TEXT_SECONDARY.with_alpha(a),
+                );
+                gpu.draw_text(
+                    &dev.name,
+                    Rect::new(body.x + 24.0, dy, body.w - 92.0, 20.0),
+                    11.5,
+                    Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+                    FontKind::Body,
+                    TextAlign::Left,
+                );
+                if let Some(pct) = dev.battery {
+                    gpu.draw_text(
+                        &format!("{}%", pct),
+                        Rect::new(body.right() - 60.0, dy, 60.0, 20.0),
+                        11.0,
+                        if pct <= 20 {
+                            Color::DANGER.with_alpha(a)
+                        } else {
+                            Color::TEXT_SECONDARY.with_alpha(a)
+                        },
+                        FontKind::Mono,
+                        TextAlign::Right,
+                    );
+                }
+                dy += 22.0;
+            }
+        }
+    }
+}
+
+pub fn timer_compact_label(snap: &AppSnapshot) -> Option<(String, f32, bool)> {
+    let t = &snap.timer;
+    match t.status {
+        TimerStatus::Running => Some((format_hms(t.remaining_ms), t.progress_fraction(), false)),
+        TimerStatus::Finished => Some(("00:00".to_string(), 0.0, true)),
+        _ => None,
+    }
+}

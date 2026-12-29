@@ -5,6 +5,8 @@ mod harbor_view;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]
+mod zenith_tabs;
+#[cfg(windows)]
 mod zenith_view;
 
 #[cfg(windows)]
@@ -18,12 +20,17 @@ fn run_windows_app() -> Result<(), String> {
         get_audio_state, get_power_status, set_default_audio_device, set_master_volume,
         set_session_volume, toggle_master_mute, toggle_session_mute,
     };
+    use horizon_core::bluetooth::get_bluetooth_devices;
+    use horizon_core::calendar::fetch_calendar_events;
     use horizon_core::hotkey::{HotkeyEvent, start_hotkey_listener};
     use horizon_core::launcher::{get_installed_apps, get_pinned_apps};
-    use horizon_core::media::{get_media_state, media_control};
+    use horizon_core::media::{ParsedLyrics, fetch_lyrics, get_media_state, media_control, media_seek};
     use horizon_core::storage::{load_config, record_launch_frecency, save_config};
     use horizon_core::system_stats::{get_system_stats, get_weather};
     use horizon_core::taskbar;
+    use horizon_core::timers::{
+        TimerMode, consume_external_timer_command, now_epoch_ms, play_timer_alert_sound,
+    };
     use horizon_core::watchdog;
     use horizon_core::windows_mgr::{
         HideMode, detect_hide_mode, focus_or_toggle_window, get_open_windows, is_dock_overlapped,
@@ -191,7 +198,7 @@ fn run_windows_app() -> Result<(), String> {
         }
     });
 
-    // Thread 2: adaptive polling for Audio, Media, System Stats, and Power
+    // Thread 2: adaptive polling for Audio, Media (+ lyrics fetch), System Stats, Power & Bluetooth
     let snap_sys = Arc::clone(&shared_snap);
     let z_gen_sys = Arc::clone(&zenith_gen);
     let h_gen_sys = Arc::clone(&harbor_gen);
@@ -202,6 +209,8 @@ fn run_windows_app() -> Result<(), String> {
         let mut last_audio: Option<Instant> = None;
         let mut last_stats_media: Option<Instant> = None;
         let mut last_power: Option<Instant> = None;
+        let mut last_bt: Option<Instant> = None;
+        let mut last_lyric_track = String::new();
         loop {
             let now = Instant::now();
             let audio_interval = if audio_open_poll.load(Ordering::Relaxed) {
@@ -212,9 +221,10 @@ fn run_windows_app() -> Result<(), String> {
             let sm_interval = if z_hidden_poll.load(Ordering::Relaxed) {
                 Duration::from_millis(4500)
             } else {
-                Duration::from_millis(1500)
+                Duration::from_millis(1200)
             };
             let power_interval = Duration::from_millis(10_000);
+            let bt_interval = Duration::from_secs(20);
 
             let do_audio = last_audio
                 .map(|t| now.duration_since(t) >= audio_interval)
@@ -224,6 +234,9 @@ fn run_windows_app() -> Result<(), String> {
                 .unwrap_or(true);
             let do_power = last_power
                 .map(|t| now.duration_since(t) >= power_interval)
+                .unwrap_or(true);
+            let do_bt = last_bt
+                .map(|t| now.duration_since(t) >= bt_interval)
                 .unwrap_or(true);
 
             if do_audio {
@@ -235,18 +248,23 @@ fn run_windows_app() -> Result<(), String> {
             if do_power {
                 last_power = Some(now);
             }
+            if do_bt {
+                last_bt = Some(now);
+            }
 
-            if do_audio || do_sm || do_power {
-                let (audio_opt, stats_media_opt, power_opt) =
+            if do_audio || do_sm || do_power || do_bt {
+                let (audio_opt, stats_media_opt, power_opt, bt_opt) =
                     tokio::task::spawn_blocking(move || {
                         let a = do_audio.then(get_audio_state);
                         let sm = do_sm.then(|| (get_system_stats(), get_media_state()));
                         let p = do_power.then(get_power_status);
-                        (a, sm, p)
+                        let b = do_bt.then(get_bluetooth_devices);
+                        (a, sm, p, b)
                     })
                     .await
-                    .unwrap_or((None, None, None));
+                    .unwrap_or((None, None, None, None));
 
+                let mut fetch_lyrics_for: Option<(String, String)> = None;
                 if let Ok(mut guard) = snap_sys.lock() {
                     if let Some(audio) = audio_opt
                         && *guard.audio != audio
@@ -266,8 +284,22 @@ fn run_windows_app() -> Result<(), String> {
                             || m.title != media.title
                             || m.artist != media.artist
                             || m.album != media.album
+                            || m.art_key != media.art_key
                             || (m.duration_secs - media.duration_secs).abs() >= 0.5
-                            || (m.position_secs - media.position_secs).abs() >= 0.8;
+                            || (m.position_secs - media.position_secs).abs() >= 0.5;
+                        let track_key = if media.has_session {
+                            format!("{}::{}", media.artist, media.title)
+                        } else {
+                            String::new()
+                        };
+                        if track_key != last_lyric_track {
+                            last_lyric_track = track_key.clone();
+                            guard.lyrics = Arc::new(ParsedLyrics::default());
+                            z_changed = true;
+                            if media.has_session {
+                                fetch_lyrics_for = Some((media.artist.clone(), media.title.clone()));
+                            }
+                        }
                         if media_changed {
                             guard.media = Arc::new(media);
                             z_changed = true;
@@ -283,6 +315,30 @@ fn run_windows_app() -> Result<(), String> {
                         z_gen_sys.fetch_add(1, Ordering::Release);
                         h_gen_sys.fetch_add(1, Ordering::Release);
                     }
+                    if let Some(bt) = bt_opt
+                        && *guard.bluetooth != bt
+                    {
+                        guard.bluetooth = Arc::new(bt);
+                        z_gen_sys.fetch_add(1, Ordering::Release);
+                    }
+                }
+
+                if let Some((artist, title)) = fetch_lyrics_for {
+                    let snap_l = Arc::clone(&snap_sys);
+                    let z_gen_l = Arc::clone(&z_gen_sys);
+                    let key_check = format!("{}::{}", artist, title);
+                    tokio::spawn(async move {
+                        if let Ok(res) = fetch_lyrics(&artist, &title).await {
+                            let parsed = ParsedLyrics::from_result(&res);
+                            if !parsed.is_empty()
+                                && let Ok(mut g) = snap_l.lock()
+                                && format!("{}::{}", g.media.artist, g.media.title) == key_check
+                            {
+                                g.lyrics = Arc::new(parsed);
+                                z_gen_l.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    });
                 }
             }
 
@@ -291,6 +347,30 @@ fn run_windows_app() -> Result<(), String> {
                 _ = audio_notify_poll.notified() => {
                     last_audio = None;
                 }
+            }
+        }
+    });
+
+    // Calendar ICS background sync (every 15 minutes)
+    let snap_cal = Arc::clone(&shared_snap);
+    let z_gen_cal = Arc::clone(&zenith_gen);
+    rt.spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(900));
+        loop {
+            tick.tick().await;
+            let sources = snap_cal
+                .lock()
+                .ok()
+                .map(|g| g.config.calendars.clone())
+                .unwrap_or_default();
+            if sources.is_empty() {
+                continue;
+            }
+            if let Ok(events) = fetch_calendar_events(sources).await
+                && let Ok(mut guard) = snap_cal.lock()
+            {
+                guard.calendar_events = Arc::new(events);
+                z_gen_cal.fetch_add(1, Ordering::Release);
             }
         }
     });
@@ -473,11 +553,15 @@ fn run_windows_app() -> Result<(), String> {
                 ev if hwnd == z_hwnd_val => {
                     z_had_event = true;
                     match ev {
-                        WindowEvent::MouseMove(p) => zenith_view.handle_move(p),
+                        WindowEvent::MouseMove(p) => {
+                            if let Some(target_secs) = zenith_view.handle_move(p, &snap) {
+                                let _ = media_seek(target_secs);
+                            }
+                        }
                         WindowEvent::MouseLeave => zenith_view.handle_leave(),
                         WindowEvent::MouseUp(_) => zenith_view.handle_up(),
                         WindowEvent::MouseDown(p) => {
-                            if let Some(act) = zenith_view.handle_click(p) {
+                            if let Some((act, scrub_frac)) = zenith_view.handle_click(p) {
                                 match act {
                                     ZenithAction::MediaPrev => {
                                         let _ = media_control("previous");
@@ -488,11 +572,90 @@ fn run_windows_app() -> Result<(), String> {
                                     ZenithAction::MediaNext => {
                                         let _ = media_control("next");
                                     }
+                                    ZenithAction::MediaSeek => {
+                                        if let Some(frac) = scrub_frac
+                                            && snap.media.duration_secs > 0.5
+                                        {
+                                            let _ = media_seek(
+                                                frac as f64 * snap.media.duration_secs,
+                                            );
+                                        }
+                                    }
+                                    ZenithAction::TimerSetMode(mode) => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.mode = mode;
+                                            snap.timer.mode = mode;
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::TimerToggle => {
+                                        let now_ms = now_epoch_ms();
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.toggle(now_ms);
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::TimerReset => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.reset();
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::TimerPreset(secs) => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.set_duration_seconds(secs);
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::TimerAdjust(unit, delta) => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.adjust_unit(unit, delta);
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::StopwatchToggle => {
+                                        let now_ms = now_epoch_ms();
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.stopwatch_toggle(now_ms);
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::StopwatchLap => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.stopwatch_lap();
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::StopwatchReset => {
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.timer.stopwatch_reset();
+                                            snap.timer = g.timer.clone();
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
                                     ZenithAction::PanelBg
                                     | ZenithAction::ToggleExpand
                                     | ZenithAction::SelectTab(_) => {}
                                 }
                             }
+                        }
+                        WindowEvent::MouseWheel(delta)
+                            if zenith_view.expanded
+                                && zenith_view.tab == zenith_view::ZenithTab::Timers
+                                && snap.timer.mode == TimerMode::Countdown =>
+                        {
+                            let step = if delta > 0.0 { 1 } else { -1 };
+                            if let Ok(mut g) = shared_snap.lock() {
+                                g.timer.adjust_unit('m', step);
+                                snap.timer = g.timer.clone();
+                            }
+                            zenith_gen.fetch_add(1, Ordering::Release);
                         }
                         _ => {}
                     }
@@ -655,6 +818,28 @@ fn run_windows_app() -> Result<(), String> {
         let now_inst = Instant::now();
         let dt = now_inst.duration_since(last_frame).as_secs_f32();
         last_frame = now_inst;
+
+        // Tick countdown timer & stopwatch and process external timer commands
+        if let Some(ext_cmd) = consume_external_timer_command() {
+            let now_ms = now_epoch_ms();
+            if let Ok(mut g) = shared_snap.lock() {
+                g.timer.apply_external_command(&ext_cmd, now_ms);
+                snap.timer = g.timer.clone();
+            }
+            zenith_gen.fetch_add(1, Ordering::Release);
+        }
+        if snap.timer.is_active() {
+            let now_ms = now_epoch_ms();
+            let mut finished = false;
+            if let Ok(mut g) = shared_snap.lock() {
+                finished = g.timer.tick(now_ms);
+                snap.timer = g.timer.clone();
+            }
+            if finished {
+                play_timer_alert_sound();
+            }
+            zenith_gen.fetch_add(1, Ordering::Release);
+        }
 
         let z_was_hidden = zenith_view.is_fully_hidden();
         let h_was_hidden = harbor_view.is_fully_hidden();

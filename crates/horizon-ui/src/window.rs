@@ -20,9 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -36,7 +36,9 @@ pub enum WindowEvent {
     MouseDown(Point),
     MouseUp(Point),
     RightUp(Point),
+    MiddleUp(Point),
     MouseWheel(f32),
+    DropFiles(Vec<String>),
     Char(char),
     KeyDown(u32),
     FocusLost,
@@ -123,6 +125,34 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONUP => {
             push_event(hwnd, WindowEvent::RightUp(unpack_point(lparam, dpi_scale)));
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            push_event(hwnd, WindowEvent::MiddleUp(unpack_point(lparam, dpi_scale)));
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let mut paths = Vec::new();
+            unsafe {
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                for i in 0..count.min(64) {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if copied > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                    }
+                }
+                DragFinish(hdrop);
+            }
+            if !paths.is_empty() {
+                push_event(hwnd, WindowEvent::DropFiles(paths));
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -254,6 +284,12 @@ impl OverlayWindow {
         }
     }
 
+    pub fn enable_drop_files(&self) {
+        unsafe {
+            windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd, true);
+        }
+    }
+
     pub fn set_bounds(&mut self, x_px: i32, y_px: i32, width_px: u32, height_px: u32) {
         self.width_px = width_px.max(1);
         self.height_px = height_px.max(1);
@@ -352,6 +388,13 @@ pub fn primary_monitor_rect() -> (i32, i32, u32, u32) {
         } else {
             (0, 0, 1920, 1080)
         }
+    }
+}
+
+pub fn is_ctrl_down() -> bool {
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+        (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
     }
 }
 

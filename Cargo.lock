@@ -211,8 +211,9 @@ checksum = "36119f3a540b086b4e436bb2b588cf98a68863470e0e880f4d0842f112a3183a"
 
 [[package]]
 name = "horizon-core"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
+ "chrono",
  "reqwest",
  "serde",
  "serde_json",
@@ -223,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-native"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "chrono",
  "horizon-core",
@@ -233,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-ui"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "horizon-core",
  "taffy",

@@ -402,6 +402,14 @@ pub fn get_cached_icon(key: &str) -> Option<Arc<BgraBitmap>> {
         .and_then(|v| v.clone())
 }
 
+pub fn put_cached_icon(key: &str, bmp: Arc<BgraBitmap>) {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(key.to_string(), Some(bmp));
+}
+
 pub fn get_aumid_for_pid(pid: u32) -> Option<String> {
     #[cfg(windows)]
     {

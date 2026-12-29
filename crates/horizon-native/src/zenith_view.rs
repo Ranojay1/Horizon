@@ -1,25 +1,44 @@
 use crate::state::AppSnapshot;
-use chrono::{Datelike, Local, Timelike};
-use horizon_core::system_stats::weather_description_es;
+use crate::zenith_tabs::{
+    render_clock_tab, render_music_tab, render_system_tab, render_timers_tab, timer_compact_label,
+};
+use chrono::{Local, Timelike};
+use horizon_core::icons;
+use horizon_core::media::active_lyric_index;
+use horizon_core::timers::{TimerMode, TimerStatus};
 use horizon_core::windows_mgr::HideMode;
-use horizon_ui::color::{Color, nested_radius};
+use horizon_ui::color::Color;
 use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
 use horizon_ui::geom::{HitMap, Point, Rect};
 use horizon_ui::icons_vec::{VectorIcon, draw_vector_icon};
 use horizon_ui::spring::{Spring, SpringConfig};
 use std::time::{Duration, Instant};
 
-pub const ZENITH_WIN_W: f32 = 520.0;
-pub const ZENITH_WIN_H: f32 = 280.0;
+pub const ZENITH_WIN_W: f32 = 580.0;
+pub const ZENITH_WIN_H: f32 = 380.0;
 
-const TAB_CLOCK_W: f32 = 66.0;
-const TAB_MUSIC_W: f32 = 70.0;
-const TAB_GAP: f32 = 4.0;
+const EXPANDED_W: f32 = 500.0;
+const EXPANDED_H: f32 = 304.0;
+const TAB_BTN_SZ: f32 = 32.0;
+const TAB_GAP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZenithTab {
-    ClockSystem,
+    Clock,
     Music,
+    Timers,
+    System,
+}
+
+impl ZenithTab {
+    pub fn icon(self) -> VectorIcon {
+        match self {
+            Self::Clock => VectorIcon::Clock,
+            Self::Music => VectorIcon::Music,
+            Self::Timers => VectorIcon::Timer,
+            Self::System => VectorIcon::Cpu,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +49,15 @@ pub enum ZenithAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaSeek,
+    TimerSetMode(TimerMode),
+    TimerToggle,
+    TimerReset,
+    TimerPreset(u64),
+    TimerAdjust(char, i64),
+    StopwatchToggle,
+    StopwatchLap,
+    StopwatchReset,
 }
 
 pub struct ZenithView {
@@ -42,7 +70,6 @@ pub struct ZenithView {
     pub y_offset: Spring,
     pub content_alpha: Spring,
     pub tab_offset_x: Spring,
-    pub tab_pill_w: Spring,
     pub cpu_anim: Spring,
     pub ram_anim: Spring,
     pub hover_breath: Spring,
@@ -50,6 +77,8 @@ pub struct ZenithView {
     pub hit_map: HitMap<ZenithAction>,
     pub eq_phase: f32,
     pub last_pill_rect: Rect,
+    pub last_scrubber_rect: Option<Rect>,
+    pub dragging_scrubber: bool,
     last_hover_at: Option<Instant>,
     was_hidden: bool,
 }
@@ -59,7 +88,7 @@ impl ZenithView {
         let cfg = SpringConfig::from_preset(preset);
         Self {
             expanded: false,
-            tab: ZenithTab::ClockSystem,
+            tab: ZenithTab::Clock,
             hover: None,
             pressed: None,
             width: Spring::new(240.0, cfg),
@@ -67,7 +96,6 @@ impl ZenithView {
             y_offset: Spring::new(8.0, cfg),
             content_alpha: Spring::new(0.0, SpringConfig::snappy()),
             tab_offset_x: Spring::new(0.0, SpringConfig::snappy()),
-            tab_pill_w: Spring::new(TAB_CLOCK_W, SpringConfig::snappy()),
             cpu_anim: Spring::new(0.0, SpringConfig::apple_quiet()),
             ram_anim: Spring::new(0.0, SpringConfig::apple_quiet()),
             hover_breath: Spring::new(0.0, SpringConfig::snappy()),
@@ -75,6 +103,8 @@ impl ZenithView {
             hit_map: HitMap::new(),
             eq_phase: 0.0,
             last_pill_rect: Rect::new((ZENITH_WIN_W - 240.0) * 0.5, 8.0, 240.0, 36.0),
+            last_scrubber_rect: None,
+            dragging_scrubber: false,
             last_hover_at: None,
             was_hidden: false,
         }
@@ -104,12 +134,34 @@ impl ZenithView {
             || !self.y_offset.is_settled_eps(0.1)
             || !self.content_alpha.is_settled_eps(0.005)
             || !self.tab_offset_x.is_settled_eps(0.1)
-            || !self.tab_pill_w.is_settled_eps(0.1)
             || !self.cpu_anim.is_settled_eps(0.05)
             || !self.ram_anim.is_settled_eps(0.05)
             || !self.hover_breath.is_settled_eps(0.05)
             || !self.press_scale.is_settled_eps(0.002)
             || (snap.media.is_playing && !self.is_fully_hidden())
+            || snap.timer.is_active()
+            || snap.timer.status == TimerStatus::Finished
+    }
+
+    fn visible_tabs(snap: &AppSnapshot) -> Vec<ZenithTab> {
+        let ew = &snap.config.enabled_widgets;
+        let mut tabs = Vec::with_capacity(4);
+        if ew.clock {
+            tabs.push(ZenithTab::Clock);
+        }
+        if ew.music {
+            tabs.push(ZenithTab::Music);
+        }
+        if ew.timers {
+            tabs.push(ZenithTab::Timers);
+        }
+        if ew.system {
+            tabs.push(ZenithTab::System);
+        }
+        if tabs.is_empty() {
+            tabs.push(ZenithTab::Clock);
+        }
+        tabs
     }
 
     pub fn tick(&mut self, dt: f32, snap: &AppSnapshot, cursor: Option<Point>) {
@@ -119,7 +171,7 @@ impl ZenithView {
             && cursor
                 .map(|p| self.last_pill_rect.expand(6.0).contains(p))
                 .unwrap_or(false);
-        if at_top_edge || over_pill || self.expanded {
+        if at_top_edge || over_pill || self.expanded || self.dragging_scrubber {
             self.last_hover_at = Some(Instant::now());
         }
         let within_grace = self
@@ -147,7 +199,6 @@ impl ZenithView {
             self.was_hidden = hidden;
         }
 
-        // Asymmetric enter/exit spring tuning: deliberate expand, snappier collapse
         let morph_cfg = if self.expanded {
             SpringConfig::from_preset(&snap.config.spring_preset)
         } else {
@@ -160,14 +211,30 @@ impl ZenithView {
         self.hover_breath.set_target(if pill_hovered { 8.0 } else { 0.0 });
         self.hover_breath.step(dt);
 
-        let target_w = if self.expanded {
-            436.0
+        let has_timer_pill = timer_compact_label(snap).is_some();
+        let auto_compact_w = if has_timer_pill {
+            280.0
         } else if snap.media.has_session {
-            326.0 + self.hover_breath.value
+            if snap.config.hud_lyrics && !snap.lyrics.lines.is_empty() && snap.media.is_playing {
+                396.0
+            } else {
+                340.0
+            }
         } else {
-            232.0 + self.hover_breath.value
+            238.0
         };
-        let target_h = if self.expanded { 214.0 } else { 36.0 };
+        let compact_w = if snap.config.pill_size_mode == "manual" {
+            snap.config.pill_manual_width.clamp(220.0, 520.0)
+        } else {
+            auto_compact_w
+        };
+
+        let target_w = if self.expanded {
+            EXPANDED_W
+        } else {
+            compact_w + self.hover_breath.value
+        };
+        let target_h = if self.expanded { EXPANDED_H } else { 36.0 };
         let target_y = if hidden { -58.0 } else { 8.0 };
 
         self.width.set_target(target_w);
@@ -178,8 +245,7 @@ impl ZenithView {
         self.height.step(dt);
         self.y_offset.step(dt);
 
-        // Fade expanded content cleanly once vessel is tall enough (no squished text)
-        let alpha_target = if self.expanded && self.height.value > 110.0 {
+        let alpha_target = if self.expanded && self.height.value > 130.0 {
             1.0
         } else {
             0.0
@@ -187,23 +253,20 @@ impl ZenithView {
         self.content_alpha.set_target(alpha_target);
         self.content_alpha.step(dt);
 
-        // Gliding tab indicator spring
-        let (tx, tw) = match self.tab {
-            ZenithTab::ClockSystem => (0.0, TAB_CLOCK_W),
-            ZenithTab::Music => (TAB_CLOCK_W + TAB_GAP, TAB_MUSIC_W),
-        };
-        self.tab_offset_x.set_target(tx);
-        self.tab_pill_w.set_target(tw);
+        let tabs = Self::visible_tabs(snap);
+        if !tabs.contains(&self.tab) {
+            self.tab = tabs[0];
+        }
+        let tab_pos = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
+        self.tab_offset_x
+            .set_target(tab_pos as f32 * (TAB_BTN_SZ + TAB_GAP));
         self.tab_offset_x.step(dt);
-        self.tab_pill_w.step(dt);
 
-        // Smooth CPU / RAM bars
         self.cpu_anim.set_target(snap.stats.cpu_percent as f32);
         self.ram_anim.set_target(snap.stats.ram_percent as f32);
         self.cpu_anim.step(dt);
         self.ram_anim.step(dt);
 
-        // Tactile press dip
         self.press_scale
             .set_target(if self.pressed.is_some() { 0.965 } else { 1.0 });
         self.press_scale.step(dt);
@@ -213,8 +276,16 @@ impl ZenithView {
         }
     }
 
-    pub fn handle_move(&mut self, p: Point) {
+    pub fn handle_move(&mut self, p: Point, snap: &AppSnapshot) -> Option<f64> {
+        if self.dragging_scrubber
+            && let Some(rect) = self.last_scrubber_rect
+            && snap.media.duration_secs > 0.5
+        {
+            let frac = ((p.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0) as f64;
+            return Some(frac * snap.media.duration_secs);
+        }
         self.hover = self.hit_map.hit_test(p).copied();
+        None
     }
 
     pub fn handle_leave(&mut self) {
@@ -224,39 +295,40 @@ impl ZenithView {
 
     pub fn handle_up(&mut self) {
         self.pressed = None;
+        self.dragging_scrubber = false;
     }
 
-    pub fn handle_click(&mut self, p: Point) -> Option<ZenithAction> {
-        let action = self.hit_map.hit_test(p).copied();
-        if action != Some(ZenithAction::PanelBg) {
-            self.pressed = action;
+    pub fn handle_click(&mut self, p: Point) -> Option<(ZenithAction, Option<f32>)> {
+        let action = self.hit_map.hit_test(p).copied()?;
+        if action != ZenithAction::PanelBg {
+            self.pressed = Some(action);
         }
+        let mut scrub_frac = None;
         match action {
-            Some(ZenithAction::ToggleExpand) => {
+            ZenithAction::ToggleExpand => {
                 self.expanded = !self.expanded;
             }
-            Some(ZenithAction::SelectTab(t)) => {
+            ZenithAction::SelectTab(t) => {
                 self.tab = t;
+            }
+            ZenithAction::MediaSeek => {
+                if let Some(rect) = self.last_scrubber_rect {
+                    self.dragging_scrubber = true;
+                    scrub_frac = Some(((p.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0));
+                }
             }
             _ => {}
         }
-        action
+        Some((action, scrub_frac))
     }
 
     pub fn has_hit(&self, p: Point) -> bool {
         self.hit_map.contains_any(p)
     }
 
-    fn weather_icon(code: u32) -> VectorIcon {
-        match code {
-            0..=1 => VectorIcon::WeatherSun,
-            51..=67 | 80..=99 => VectorIcon::WeatherRain,
-            _ => VectorIcon::WeatherCloud,
-        }
-    }
-
     pub fn render(&mut self, gpu: &mut GpuSurface, snap: &AppSnapshot) {
         self.hit_map.clear();
+        self.last_scrubber_rect = None;
         let (win_w, _) = gpu.logical_size();
         let base_w = self.width.value.clamp(120.0, win_w - 16.0);
         let base_h = self.height.value.clamp(28.0, ZENITH_WIN_H - 12.0);
@@ -281,18 +353,34 @@ impl ZenithView {
         } else {
             h * 0.5
         };
-        let accent = snap.accent.rgb;
-        let accent_tint = if snap.media.is_playing { 0.35 } else { 0.0 };
 
-        gpu.draw_glass_panel(pill, radius, snap.config.glass_opacity, accent, accent_tint);
+        let tint_rgb = if snap.media.has_session
+            && let Some(rgb) = snap.media.accent_rgb
+        {
+            rgb
+        } else {
+            snap.accent.rgb
+        };
+        let accent_strength = if snap.media.has_session && snap.media.accent_rgb.is_some() {
+            snap.config.album_tint * 2.2
+        } else if snap.media.is_playing {
+            0.30
+        } else {
+            0.0
+        };
 
-        // Register solid background hit region immediately so gaps never click through
+        gpu.draw_glass_panel(pill, radius, snap.config.glass_opacity, tint_rgb, accent_strength);
+
         if self.expanded {
             self.hit_map.push(pill, ZenithAction::PanelBg);
         } else if self.height.value < 90.0 {
             self.hit_map.push(pill, ZenithAction::ToggleExpand);
             if self.hover == Some(ZenithAction::ToggleExpand) {
-                gpu.fill_rounded_rect(pill.inset(1.0), (radius - 1.0).max(0.0), Color::rgba(1.0, 1.0, 1.0, 0.045));
+                gpu.fill_rounded_rect(
+                    pill.inset(1.0),
+                    (radius - 1.0).max(0.0),
+                    Color::rgba(1.0, 1.0, 1.0, 0.045),
+                );
             }
         }
 
@@ -313,33 +401,105 @@ impl ZenithView {
             hhmm.clone()
         };
 
-        // Compact pill view (clean crossfade out when expanding)
-        if self.height.value < 90.0 {
-            let compact_a = (1.0 - (self.height.value - 36.0) / 48.0).clamp(0.0, 1.0);
+        // Compact Dynamic Island pill
+        if self.height.value < 105.0 {
+            let compact_a = (1.0 - (self.height.value - 36.0) / 56.0).clamp(0.0, 1.0);
             gpu.push_clip(pill.inset(2.0));
-            if snap.media.has_session {
-                let eq_x = pill.x + 16.0;
-                for i in 0..3 {
-                    let amp = if snap.media.is_playing {
-                        let s = (self.eq_phase + i as f32 * 1.35).sin().abs();
-                        4.0 + s * 9.0
+
+            if let Some((t_text, t_frac, finished)) = timer_compact_label(snap) {
+                draw_vector_icon(
+                    gpu,
+                    VectorIcon::Timer,
+                    Rect::new(pill.x + 14.0, pill.center_y() - 8.0, 16.0, 16.0),
+                    if finished {
+                        Color::OK.with_alpha(compact_a)
                     } else {
-                        4.5
-                    };
-                    gpu.fill_rounded_rect(
-                        Rect::new(eq_x + i as f32 * 5.0, pill.center_y() - amp * 0.5, 2.5, amp),
-                        1.25,
-                        if snap.media.is_playing {
-                            Color::TEXT_PRIMARY.with_alpha(0.9 * compact_a)
-                        } else {
-                            Color::TEXT_MUTED.with_alpha(compact_a)
-                        },
-                    );
+                        Color::from_rgb_f32(snap.accent.rgb, compact_a)
+                    },
+                );
+                gpu.draw_text(
+                    &t_text,
+                    Rect::new(pill.x + 36.0, pill.y, 76.0, pill.h),
+                    13.0,
+                    if finished {
+                        Color::OK.with_alpha(compact_a)
+                    } else {
+                        Color::TEXT_PRIMARY.with_alpha(compact_a)
+                    },
+                    FontKind::Mono,
+                    TextAlign::Left,
+                );
+                let bar = Rect::new(pill.x + 114.0, pill.center_y() - 1.5, pill.w - 208.0, 3.0);
+                if bar.w > 24.0 {
+                    gpu.fill_rounded_rect(bar, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.14 * compact_a));
+                    if t_frac > 0.005 {
+                        gpu.fill_rounded_rect(
+                            Rect::new(bar.x, bar.y, bar.w * t_frac, bar.h),
+                            1.5,
+                            Color::from_rgb_f32(snap.accent.rgb, 0.9 * compact_a),
+                        );
+                    }
                 }
+                gpu.draw_hairline_v(pill.right() - 86.0, pill.y + 10.0, pill.bottom() - 10.0);
+                gpu.draw_text(
+                    &compact_time,
+                    Rect::new(pill.right() - 78.0, pill.y, 64.0, pill.h),
+                    12.0,
+                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    FontKind::Mono,
+                    TextAlign::Right,
+                );
+            } else if snap.media.has_session {
+                let text_start_x = if let Some(bmp) = snap
+                    .media
+                    .art_key
+                    .as_deref()
+                    .and_then(icons::get_cached_icon)
+                {
+                    let key = snap.media.art_key.as_deref().unwrap_or_default();
+                    gpu.draw_bgra_bitmap_rounded(
+                        key,
+                        &bmp,
+                        Rect::new(pill.x + 9.0, pill.center_y() - 11.0, 22.0, 22.0),
+                        6.0,
+                        compact_a,
+                    );
+                    pill.x + 38.0
+                } else {
+                    let eq_x = pill.x + 15.0;
+                    for i in 0..3 {
+                        let amp = if snap.media.is_playing {
+                            let s = (self.eq_phase + i as f32 * 1.35).sin().abs();
+                            4.0 + s * 9.0
+                        } else {
+                            4.5
+                        };
+                        gpu.fill_rounded_rect(
+                            Rect::new(eq_x + i as f32 * 5.0, pill.center_y() - amp * 0.5, 2.5, amp),
+                            1.25,
+                            if snap.media.is_playing {
+                                Color::TEXT_PRIMARY.with_alpha(0.9 * compact_a)
+                            } else {
+                                Color::TEXT_MUTED.with_alpha(compact_a)
+                            },
+                        );
+                    }
+                    pill.x + 36.0
+                };
+
+                let pill_text = if snap.config.hud_lyrics
+                    && snap.media.is_playing
+                    && let Some(idx) = active_lyric_index(&snap.lyrics.lines, snap.media.position_secs)
+                    && let Some(line) = snap.lyrics.lines.get(idx)
+                {
+                    line.text.clone()
+                } else {
+                    snap.media.title.clone()
+                };
 
                 gpu.draw_text(
-                    &snap.media.title,
-                    Rect::new(pill.x + 36.0, pill.y, pill.w - 134.0, pill.h),
+                    &pill_text,
+                    Rect::new(text_start_x, pill.y, pill.right() - 94.0 - text_start_x, pill.h),
                     12.0,
                     Color::TEXT_PRIMARY.with_alpha(compact_a),
                     FontKind::BodyMedium,
@@ -364,10 +524,14 @@ impl ZenithView {
                     TextAlign::Left,
                 );
                 gpu.draw_hairline_v(pill.x + 98.0, pill.y + 10.0, pill.bottom() - 10.0);
-                let chip = format!(
-                    "CPU {}% · RAM {}%",
-                    snap.stats.cpu_percent, snap.stats.ram_percent
-                );
+                let chip = if let Some(ref wx) = snap.weather {
+                    format!("{:.0}° · CPU {}%", wx.temp_c, snap.stats.cpu_percent)
+                } else {
+                    format!(
+                        "CPU {}% · RAM {}%",
+                        snap.stats.cpu_percent, snap.stats.ram_percent
+                    )
+                };
                 gpu.draw_text(
                     &chip,
                     Rect::new(pill.x + 108.0, pill.y, pill.w - 124.0, pill.h),
@@ -381,68 +545,61 @@ impl ZenithView {
             return;
         }
 
-        // Expanded Dynamic Island card — Apple HIG + MUJI editorial simplicity (zero nested boxes)
+        // Expanded Dynamic Island card with icon-only gliding tab bar
         let a = self.content_alpha.value.clamp(0.0, 1.0);
         if a <= 0.02 {
             return;
         }
 
         let pad = 16.0;
-        let inner_r = nested_radius(radius, pad);
         gpu.push_clip(pill.inset(1.0));
 
-        // Header: gliding tab selector + vector Close button
+        let tabs = Self::visible_tabs(snap);
         let tab_origin_x = pill.x + pad;
-        let tab_y = pill.y + 13.0;
-        let tab_h = 26.0;
+        let tab_y = pill.y + 11.0;
 
         let active_pill = Rect::new(
             tab_origin_x + self.tab_offset_x.value,
             tab_y,
-            self.tab_pill_w.value,
-            tab_h,
+            TAB_BTN_SZ,
+            TAB_BTN_SZ,
         );
-        gpu.fill_rounded_rect(active_pill, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.13 * a));
+        gpu.fill_rounded_rect(active_pill, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.14 * a));
 
-        let tab1_r = Rect::new(tab_origin_x, tab_y, TAB_CLOCK_W, tab_h);
-        let tab2_r = Rect::new(tab1_r.right() + TAB_GAP, tab_y, TAB_MUSIC_W, tab_h);
-
-        for (rect, tab, label) in [
-            (tab1_r, ZenithTab::ClockSystem, "Reloj"),
-            (tab2_r, ZenithTab::Music, "Música"),
-        ] {
-            let active = self.tab == tab;
-            let hovered = self.hover == Some(ZenithAction::SelectTab(tab));
+        for (i, tab) in tabs.iter().enumerate() {
+            let r = Rect::new(
+                tab_origin_x + i as f32 * (TAB_BTN_SZ + TAB_GAP),
+                tab_y,
+                TAB_BTN_SZ,
+                TAB_BTN_SZ,
+            );
+            let active = self.tab == *tab;
+            let hovered = self.hover == Some(ZenithAction::SelectTab(*tab));
             let col = if active {
                 Color::TEXT_PRIMARY.with_alpha(a)
             } else if hovered {
-                Color::TEXT_SECONDARY.with_alpha((0.92 * a).min(1.0))
+                Color::TEXT_SECONDARY.with_alpha((0.94 * a).min(1.0))
             } else {
                 Color::TEXT_MUTED.with_alpha(a)
             };
-            gpu.draw_text(label, rect, 12.0, col, FontKind::BodyMedium, TextAlign::Center);
-            self.hit_map.push(rect, ZenithAction::SelectTab(tab));
+            draw_vector_icon(gpu, tab.icon(), r.inset(7.5), col);
+            self.hit_map.push(r, ZenithAction::SelectTab(*tab));
         }
 
-        let close_r = Rect::new(pill.right() - pad - 26.0, tab_y, 26.0, 26.0);
+        let close_r = Rect::new(pill.right() - pad - 28.0, tab_y + 2.0, 28.0, 28.0);
         let close_hovered = self.hover == Some(ZenithAction::ToggleExpand);
-        let close_scale = if self.pressed == Some(ZenithAction::ToggleExpand) {
-            self.press_scale.value
-        } else {
-            1.0
-        };
         if close_hovered {
             gpu.fill_circle(
                 close_r.center_x(),
                 close_r.center_y(),
-                13.0 * close_scale,
-                Color::rgba(1.0, 1.0, 1.0, 0.11 * a),
+                14.0,
+                Color::rgba(1.0, 1.0, 1.0, 0.12 * a),
             );
         }
         draw_vector_icon(
             gpu,
             VectorIcon::Close,
-            close_r.inset(5.0),
+            close_r.inset(6.0),
             if close_hovered {
                 Color::TEXT_PRIMARY.with_alpha(a)
             } else {
@@ -451,8 +608,7 @@ impl ZenithView {
         );
         self.hit_map.push(close_r, ZenithAction::ToggleExpand);
 
-        // Clean single hairline separating header from content
-        let header_line_y = pill.y + 49.0;
+        let header_line_y = pill.y + 52.0;
         gpu.draw_hairline_h(pill.x + pad, pill.right() - pad, header_line_y);
 
         let body = Rect::new(
@@ -463,308 +619,12 @@ impl ZenithView {
         );
 
         match self.tab {
-            ZenithTab::ClockSystem => {
-                // Strong Apple HIG typographic display clock
-                gpu.draw_text(
-                    &hhmm,
-                    Rect::new(body.x, body.y - 2.0, 134.0, 48.0),
-                    38.0,
-                    Color::TEXT_PRIMARY.with_alpha(a),
-                    FontKind::DisplaySemiBold,
-                    TextAlign::Left,
-                );
-                if snap.config.show_seconds {
-                    gpu.draw_text(
-                        &sec_str,
-                        Rect::new(body.x + 118.0, body.y + 12.0, 52.0, 28.0),
-                        16.0,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Mono,
-                        TextAlign::Left,
-                    );
-                }
-
-                let day_name = match now.weekday() {
-                    chrono::Weekday::Mon => "Lunes",
-                    chrono::Weekday::Tue => "Martes",
-                    chrono::Weekday::Wed => "Miércoles",
-                    chrono::Weekday::Thu => "Jueves",
-                    chrono::Weekday::Fri => "Viernes",
-                    chrono::Weekday::Sat => "Sábado",
-                    chrono::Weekday::Sun => "Domingo",
-                };
-                let month_name = match now.month() {
-                    1 => "enero",
-                    2 => "febrero",
-                    3 => "marzo",
-                    4 => "abril",
-                    5 => "mayo",
-                    6 => "junio",
-                    7 => "julio",
-                    8 => "agosto",
-                    9 => "septiembre",
-                    10 => "octubre",
-                    11 => "noviembre",
-                    _ => "diciembre",
-                };
-                gpu.draw_text(
-                    &format!("{} {} de {}", day_name, now.day(), month_name),
-                    Rect::new(body.x, body.y + 44.0, 210.0, 20.0),
-                    12.0,
-                    Color::TEXT_SECONDARY.with_alpha(a),
-                    FontKind::Body,
-                    TextAlign::Left,
-                );
-
-                // Quiet vertical hairline instead of a nested card box
-                let div_x = body.x + 224.0;
-                gpu.draw_hairline_v(div_x, body.y + 4.0, body.y + 62.0);
-
-                // Open editorial weather section
-                let wx_x = div_x + 16.0;
-                let wx_w = body.right() - wx_x;
-                if let Some(ref wdata) = snap.weather {
-                    draw_vector_icon(
-                        gpu,
-                        Self::weather_icon(wdata.weather_code),
-                        Rect::new(wx_x, body.y + 8.0, 22.0, 22.0),
-                        Color::TEXT_SECONDARY.with_alpha(a),
-                    );
-                    gpu.draw_text(
-                        &format!("{:.0}°", wdata.temp_c),
-                        Rect::new(wx_x + 28.0, body.y, 70.0, 38.0),
-                        28.0,
-                        Color::TEXT_PRIMARY.with_alpha(a),
-                        FontKind::DisplaySemiBold,
-                        TextAlign::Left,
-                    );
-                    gpu.draw_text(
-                        &wdata.city,
-                        Rect::new(wx_x, body.y + 36.0, wx_w, 16.0),
-                        11.5,
-                        Color::TEXT_PRIMARY.with_alpha(0.86 * a),
-                        FontKind::BodyMedium,
-                        TextAlign::Left,
-                    );
-                    gpu.draw_text(
-                        weather_description_es(wdata.weather_code),
-                        Rect::new(wx_x, body.y + 51.0, wx_w, 15.0),
-                        10.5,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Body,
-                        TextAlign::Left,
-                    );
-                } else {
-                    gpu.draw_text(
-                        "Sin clima",
-                        Rect::new(wx_x, body.y + 20.0, wx_w, 22.0),
-                        11.5,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Body,
-                        TextAlign::Left,
-                    );
-                }
-
-                // Horizontal hairline before system metrics
-                let metrics_top = body.y + 78.0;
-                gpu.draw_hairline_h(body.x, body.right(), metrics_top);
-
-                let rows = [
-                    (
-                        "CPU",
-                        self.cpu_anim.value,
-                        format!("{}%", snap.stats.cpu_percent),
-                    ),
-                    (
-                        "RAM",
-                        self.ram_anim.value,
-                        format!(
-                            "{:.1} / {:.1} GB",
-                            snap.stats.ram_used_gb, snap.stats.ram_total_gb
-                        ),
-                    ),
-                ];
-                for (i, (label, pct_f, detail)) in rows.iter().enumerate() {
-                    let row_y = metrics_top + 10.0 + i as f32 * 24.0;
-                    gpu.draw_text(
-                        label,
-                        Rect::new(body.x, row_y, 38.0, 18.0),
-                        10.5,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Mono,
-                        TextAlign::Left,
-                    );
-                    let track = Rect::new(body.x + 44.0, row_y + 7.5, body.w - 150.0, 3.0);
-                    gpu.fill_rounded_rect(track, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.11 * a));
-                    let fill_w = track.w * (*pct_f / 100.0).clamp(0.0, 1.0);
-                    if fill_w > 1.0 {
-                        gpu.fill_rounded_rect(
-                            Rect::new(track.x, track.y, fill_w, track.h),
-                            1.5,
-                            Color::TEXT_PRIMARY.with_alpha(0.84 * a),
-                        );
-                    }
-                    gpu.draw_text(
-                        detail,
-                        Rect::new(body.right() - 96.0, row_y, 96.0, 18.0),
-                        10.5,
-                        Color::TEXT_SECONDARY.with_alpha(a),
-                        FontKind::Mono,
-                        TextAlign::Right,
-                    );
-                }
-
-                // Optical vector battery indicator at bottom if present
-                if snap.power.has_battery {
-                    let by = body.bottom() - 12.0;
-                    draw_vector_icon(
-                        gpu,
-                        VectorIcon::Battery {
-                            percent: snap.power.percent,
-                            charging: snap.power.charging,
-                        },
-                        Rect::new(body.x, by - 4.0, 18.0, 18.0),
-                        Color::TEXT_SECONDARY.with_alpha(a),
-                    );
-                    let bat_txt = if snap.power.charging {
-                        format!("{}% · Cargando", snap.power.percent)
-                    } else {
-                        format!("{}%", snap.power.percent)
-                    };
-                    gpu.draw_text(
-                        &bat_txt,
-                        Rect::new(body.x + 24.0, by - 4.0, 160.0, 18.0),
-                        10.5,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Mono,
-                        TextAlign::Left,
-                    );
-                }
-            }
-            ZenithTab::Music => {
-                if snap.media.has_session {
-                    gpu.draw_text_top(
-                        &snap.media.title,
-                        Rect::new(body.x, body.y + 4.0, body.w, 28.0),
-                        19.0,
-                        Color::TEXT_PRIMARY.with_alpha(a),
-                        FontKind::DisplaySemiBold,
-                        TextAlign::Left,
-                    );
-                    let sub = if snap.media.album.is_empty() {
-                        snap.media.artist.clone()
-                    } else {
-                        format!("{} · {}", snap.media.artist, snap.media.album)
-                    };
-                    gpu.draw_text_top(
-                        &sub,
-                        Rect::new(body.x, body.y + 34.0, body.w, 20.0),
-                        12.0,
-                        Color::TEXT_SECONDARY.with_alpha(a),
-                        FontKind::Body,
-                        TextAlign::Left,
-                    );
-
-                    // Clean 3px progress track + timestamps
-                    let frac = if snap.media.duration_secs > 0.1 {
-                        (snap.media.position_secs / snap.media.duration_secs) as f32
-                    } else {
-                        0.0
-                    };
-                    let track = Rect::new(body.x, body.y + 68.0, body.w, 3.0);
-                    gpu.fill_rounded_rect(track, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.12 * a));
-                    if frac > 0.005 {
-                        gpu.fill_rounded_rect(
-                            Rect::new(track.x, track.y, track.w * frac.clamp(0.0, 1.0), track.h),
-                            1.5,
-                            Color::TEXT_PRIMARY.with_alpha(0.9 * a),
-                        );
-                    }
-                    let fmt_time = |s: f64| {
-                        let total = s.max(0.0) as u32;
-                        format!("{}:{:02}", total / 60, total % 60)
-                    };
-                    gpu.draw_text(
-                        &fmt_time(snap.media.position_secs),
-                        Rect::new(body.x, body.y + 76.0, 60.0, 14.0),
-                        10.0,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Mono,
-                        TextAlign::Left,
-                    );
-                    gpu.draw_text(
-                        &fmt_time(snap.media.duration_secs),
-                        Rect::new(body.right() - 60.0, body.y + 76.0, 60.0, 14.0),
-                        10.0,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Mono,
-                        TextAlign::Right,
-                    );
-
-                    // Geometric vector transport controls with tactile 0.965 press spring
-                    let cy = body.y + 114.0;
-                    let cx = body.center_x();
-                    let btns = [
-                        (
-                            Rect::new(cx - 82.0, cy - 18.0, 36.0, 36.0),
-                            ZenithAction::MediaPrev,
-                            VectorIcon::Prev,
-                            false,
-                        ),
-                        (
-                            Rect::new(cx - 22.0, cy - 22.0, 44.0, 44.0),
-                            ZenithAction::MediaPlayPause,
-                            if snap.media.is_playing {
-                                VectorIcon::Pause
-                            } else {
-                                VectorIcon::Play
-                            },
-                            true,
-                        ),
-                        (
-                            Rect::new(cx + 46.0, cy - 18.0, 36.0, 36.0),
-                            ZenithAction::MediaNext,
-                            VectorIcon::Next,
-                            false,
-                        ),
-                    ];
-                    for (r, act, icon, is_main) in btns {
-                        let hovered = self.hover == Some(act);
-                        let sc = if self.pressed == Some(act) {
-                            self.press_scale.value
-                        } else {
-                            1.0
-                        };
-                        let bg = if is_main {
-                            Color::TEXT_PRIMARY.with_alpha(if hovered { 1.0 * a } else { 0.94 * a })
-                        } else if hovered {
-                            Color::rgba(1.0, 1.0, 1.0, 0.14 * a)
-                        } else {
-                            Color::rgba(1.0, 1.0, 1.0, 0.0)
-                        };
-                        gpu.fill_circle(r.center_x(), r.center_y(), r.w * 0.5 * sc, bg);
-                        let fg = if is_main {
-                            Color::GLASS_BASE.with_alpha(a)
-                        } else {
-                            Color::TEXT_PRIMARY.with_alpha(if hovered { a } else { 0.78 * a })
-                        };
-                        draw_vector_icon(gpu, icon, r.inset(if is_main { 12.0 } else { 9.0 }), fg);
-                        self.hit_map.push(r, act);
-                    }
-                } else {
-                    gpu.draw_text(
-                        "Nada en reproducción",
-                        Rect::new(body.x, body.y, body.w, body.h),
-                        12.5,
-                        Color::TEXT_MUTED.with_alpha(a),
-                        FontKind::Body,
-                        TextAlign::Center,
-                    );
-                }
-            }
+            ZenithTab::Clock => render_clock_tab(gpu, snap, body, a, &hhmm, &sec_str),
+            ZenithTab::Music => render_music_tab(self, gpu, snap, body, a),
+            ZenithTab::Timers => render_timers_tab(self, gpu, snap, body, a),
+            ZenithTab::System => render_system_tab(self, gpu, snap, body, a),
         }
 
-        let _ = inner_r;
         gpu.pop_clip();
     }
 }
