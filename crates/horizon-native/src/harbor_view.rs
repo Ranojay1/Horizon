@@ -157,6 +157,7 @@ pub struct HarborView {
     pub last_panel_rect: Option<Rect>,
     pub last_dock_w: f32,
     pub last_dock_h: f32,
+    pub last_win_h: f32,
     last_hover_at: Option<Instant>,
     was_hidden: bool,
 }
@@ -202,6 +203,7 @@ impl HarborView {
             last_panel_rect: None,
             last_dock_w: 420.0,
             last_dock_h: 56.0,
+            last_win_h: HARBOR_WIN_H,
             last_hover_at: None,
             was_hidden: false,
         }
@@ -220,10 +222,11 @@ impl HarborView {
         }
         let half_w = self.last_dock_w * 0.5 + 24.0;
         let cx = HARBOR_WIN_W * 0.5;
+        let win_h = self.last_win_h.max(12.0);
         cursor
             .map(|p| {
-                p.y >= HARBOR_WIN_H - 8.0
-                    && p.y <= HARBOR_WIN_H + 4.0
+                p.y >= win_h - 8.0
+                    && p.y <= win_h + 4.0
                     && (p.x - cx).abs() <= half_w
             })
             .unwrap_or(false)
@@ -306,11 +309,14 @@ impl HarborView {
     }
 
     pub fn handle_right_up(&mut self, p: Point) -> bool {
+        let prev_h = self.last_win_h.max(12.0);
+        let y_from_bottom = prev_h - p.y;
         for sh in &self.last_slot_hits {
             if sh.rect.contains(p) {
                 self.context_menu = Some(ContextMenuState {
                     x: p.x.clamp(12.0, HARBOR_WIN_W - 210.0),
-                    y: (p.y - 170.0).max(12.0),
+                    // Store Y relative to the expanded HARBOR_WIN_H canvas so resizing up keeps it anchored
+                    y: (HARBOR_WIN_H - y_from_bottom - 170.0).max(12.0),
                     hwnd: sh.hwnd,
                     pid: sh.pid,
                     path: sh.path.clone(),
@@ -705,6 +711,7 @@ impl HarborView {
         self.tooltip_target_text = None;
 
         let (win_w, win_h) = gpu.logical_size();
+        self.last_win_h = win_h;
         let accent = snap.accent.rgb;
         let slots = self.build_dock_slots(snap);
         let slot_count = slots.len();

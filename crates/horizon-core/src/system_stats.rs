@@ -140,11 +140,7 @@ struct IpWhoResp {
 }
 
 pub async fn get_weather(city: Option<&str>) -> Result<WeatherData, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Horizon-Native/0.1")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::http_client()?;
 
     let (lat, lon, resolved_city) = if let Some(q) = city.filter(|s| !s.trim().is_empty()) {
         let resp = client

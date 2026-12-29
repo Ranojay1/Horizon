@@ -213,8 +213,14 @@ fn read_smtc_state() -> MediaState {
                     let bytes_loaded = reader.LoadAsync(size).ok()?.get().ok()?;
                     let mut buf = vec![0u8; bytes_loaded as usize];
                     reader.ReadBytes(&mut buf).ok()?;
-                    let bmp = crate::wic::decode_image_to_bgra(&buf, 256)?;
+                    let bmp = crate::wic::decode_image_to_bgra(&buf, 160)?;
                     let rgb = crate::wic::dominant_color_rgb(&bmp);
+                    // Evict previous track art so only the current album cover sits in RAM/VRAM
+                    if let Ok(g) = THUMB_CACHE.lock()
+                        && let Some((_, Some((ref prev_key, _)))) = *g
+                    {
+                        crate::icons::remove_cached_icon(prev_key);
+                    }
                     crate::icons::put_cached_icon(&cache_key, bmp);
                     Some((cache_key.clone(), rgb))
                 })();
@@ -376,11 +382,7 @@ pub async fn fetch_lyrics(artist: &str, title: &str) -> Result<LyricsResult, Str
     let clean_title = clean_track_title(title);
     let clean_artist = artist.replace(" - Topic", "").trim().to_string();
 
-    let client = reqwest::Client::builder()
-        .user_agent("Horizon-Native/0.1")
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::http_client()?;
 
     if !clean_artist.is_empty()
         && !clean_title.is_empty()

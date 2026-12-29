@@ -187,10 +187,7 @@ pub async fn connect_discord_rpc(
     .await
     .map_err(|e| e.to_string())??;
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = crate::http_client()?;
     let token_resp = http
         .post("https://discord.com/api/oauth2/token")
         .form(&[
@@ -266,10 +263,7 @@ pub async fn reconnect_discord_rpc(client_id: &str) -> Result<DiscordAuthResult,
         }
     }
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = crate::http_client()?;
     let refresh_resp = http
         .post("https://discord.com/api/oauth2/token")
         .form(&[
@@ -412,9 +406,7 @@ pub async fn get_discord_voice_state() -> DiscordVoiceState {
         .map(|p| (p.avatar_key.clone(), p.avatar_url.clone()))
         .collect();
     if !missing.is_empty()
-        && let Ok(http) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
+        && let Ok(http) = crate::http_client()
     {
         for (key, url) in missing {
             if let Ok(resp) = http.get(&url).send().await

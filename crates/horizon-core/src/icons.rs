@@ -9,6 +9,8 @@ pub struct BgraBitmap {
     pub pixels: Vec<u8>,
 }
 
+const MAX_ICON_CACHE_ENTRIES: usize = 64;
+
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<BgraBitmap>>>>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<HashMap<String, Option<Arc<BgraBitmap>>>> {
@@ -268,13 +270,31 @@ mod win_impl {
         F: FnOnce() -> Option<R> + Send + 'static,
         R: Send + 'static,
     {
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            f()
-        })
-        .join()
-        .ok()
-        .flatten()
+        use std::sync::{Mutex, OnceLock, mpsc};
+
+        type StaJob = Box<dyn FnOnce() + Send + 'static>;
+        static STA_TX: OnceLock<Mutex<mpsc::Sender<StaJob>>> = OnceLock::new();
+
+        let tx = STA_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<StaJob>();
+            let _ = std::thread::Builder::new()
+                .name("horizon-icon-sta".into())
+                .stack_size(256 * 1024)
+                .spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                });
+            Mutex::new(tx)
+        });
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let job: StaJob = Box::new(move || {
+            let _ = resp_tx.send(f());
+        });
+        tx.lock().ok()?.send(job).ok()?;
+        resp_rx.recv().ok().flatten()
     }
 
     pub fn extract_shell_item_icon(parsing_name: &str) -> Option<Arc<BgraBitmap>> {
@@ -394,6 +414,14 @@ mod win_impl {
     }
 }
 
+fn cache_insert_bounded(key: String, val: Option<Arc<BgraBitmap>>) {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_ICON_CACHE_ENTRIES && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, val);
+}
+
 pub fn get_cached_icon(key: &str) -> Option<Arc<BgraBitmap>> {
     cache()
         .lock()
@@ -403,11 +431,18 @@ pub fn get_cached_icon(key: &str) -> Option<Arc<BgraBitmap>> {
 }
 
 pub fn put_cached_icon(key: &str, bmp: Arc<BgraBitmap>) {
-    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 256 {
-        map.clear();
-    }
-    map.insert(key.to_string(), Some(bmp));
+    cache_insert_bounded(key.to_string(), Some(bmp));
+}
+
+pub fn remove_cached_icon(key: &str) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+pub fn clear_cache() {
+    cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub fn get_aumid_for_pid(pid: u32) -> Option<String> {
@@ -442,10 +477,7 @@ pub fn get_icon_for_path(path: &str) -> Option<Arc<BgraBitmap>> {
     #[cfg(not(windows))]
     let loaded: Option<Arc<BgraBitmap>> = None;
 
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, loaded.clone());
+    cache_insert_bounded(key, loaded.clone());
     loaded
 }
 
@@ -492,10 +524,7 @@ pub fn get_icon_for_window(
         None
     };
 
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, loaded.clone());
+    cache_insert_bounded(key, loaded.clone());
     loaded
 }
 

@@ -22,3 +22,20 @@ pub mod timers;
 pub mod watchdog;
 pub mod wic;
 pub mod windows_mgr;
+
+static HTTP_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+    std::sync::OnceLock::new();
+
+/// Shared, lazily initialized HTTP client with tight connection pool limits to minimize RAM/TLS state.
+pub fn http_client() -> Result<&'static reqwest::Client, String> {
+    let res = HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Horizon-Native/0.1")
+            .timeout(std::time::Duration::from_secs(10))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(Clone::clone)
+}

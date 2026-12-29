@@ -139,6 +139,25 @@ pub fn spawn_self_watchdog() {
     let _ = (SystemTime::now().duration_since(UNIX_EPOCH),);
 }
 
+#[cfg(windows)]
+pub fn trim_process_working_set() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            hprocess: isize,
+            dwminimumworkingsetsize: usize,
+            dwmaximumworkingsetsize: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_process_working_set() {}
+
 pub fn run_if_watchdog_mode() -> bool {
     let mut args = std::env::args().skip(1);
     let mut target_pid: Option<u32> = None;
@@ -167,6 +186,8 @@ pub fn run_if_watchdog_mode() -> bool {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        trim_process_working_set();
 
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, _pid) {

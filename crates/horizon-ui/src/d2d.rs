@@ -1,9 +1,11 @@
 use crate::color::Color;
 use crate::geom::Rect;
 use horizon_core::icons::BgraBitmap;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -25,7 +27,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -44,8 +47,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -109,12 +112,14 @@ pub enum FontKind {
     Mono,
 }
 
-pub struct GpuSurface {
+const MAX_GPU_BITMAP_CACHE: usize = 64;
+const MAX_FORMAT_CACHE: usize = 48;
+
+struct SharedGpu {
     _d3d_device: ID3D11Device,
-    swap_chain: IDXGISwapChain1,
+    dxgi_device: IDXGIDevice,
+    dxgi_factory: IDXGIFactory2,
     dcomp_device: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
     d2d_factory_base: ID2D1Factory,
     _d2d_device: ID2D1Device,
     dc: ID2D1DeviceContext,
@@ -126,17 +131,17 @@ pub struct GpuSurface {
     specular_stops: Option<ID2D1GradientStopCollection>,
     bitmap_cache: HashMap<String, ID2D1Bitmap1>,
     format_cache: HashMap<(u8, u32, u8, bool), IDWriteTextFormat>,
-    width_px: u32,
-    height_px: u32,
-    dpi_scale: f32,
 }
 
-impl GpuSurface {
-    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi_scale: f32) -> Result<Self, String> {
-        let w = width_px.max(1);
-        let h = height_px.max(1);
-        let scale = dpi_scale.clamp(0.5, 4.0);
+/// Shared single-device GPU context reused by both Zenith and Harbor surfaces
+/// (halves D3D11 + D2D + DirectComposition + DirectWrite RAM/VRAM overhead).
+#[derive(Clone)]
+pub struct GpuContext {
+    shared: Rc<RefCell<SharedGpu>>,
+}
 
+impl GpuContext {
+    pub fn new() -> Result<Self, String> {
         unsafe {
             let feature_levels = [
                 D3D_FEATURE_LEVEL_11_1,
@@ -145,7 +150,7 @@ impl GpuSurface {
                 D3D_FEATURE_LEVEL_10_0,
             ];
             let mut d3d_device: Option<ID3D11Device> = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
 
             let hr = D3D11CreateDevice(
                 None,
@@ -178,27 +183,6 @@ impl GpuSurface {
             let dxgi_factory: IDXGIFactory2 =
                 adapter.GetParent().map_err(|e| e.to_string())?;
 
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-
-            let swap_chain = dxgi_factory
-                .CreateSwapChainForComposition(&dxgi_device, &sc_desc, None)
-                .map_err(|e| format!("CreateSwapChainForComposition failed: {}", e))?;
-
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
                     .map_err(|e| format!("D2D1CreateFactory failed: {}", e))?;
@@ -210,25 +194,10 @@ impl GpuSurface {
             let dc = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .map_err(|e| format!("D2D CreateDeviceContext failed: {}", e))?;
-
-            dc.SetDpi(96.0 * scale, 96.0 * scale);
             dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
 
             let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
                 .map_err(|e| format!("DCompositionCreateDevice failed: {}", e))?;
-            let dcomp_target = dcomp_device
-                .CreateTargetForHwnd(hwnd, true)
-                .map_err(|e| format!("CreateTargetForHwnd failed: {}", e))?;
-            let dcomp_visual = dcomp_device
-                .CreateVisual()
-                .map_err(|e| format!("CreateVisual failed: {}", e))?;
-            dcomp_visual
-                .SetContent(&swap_chain)
-                .map_err(|e| e.to_string())?;
-            dcomp_target
-                .SetRoot(&dcomp_visual)
-                .map_err(|e| e.to_string())?;
-            dcomp_device.Commit().map_err(|e| e.to_string())?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {}", e))?;
@@ -299,35 +268,129 @@ impl GpuSurface {
                 )
                 .ok();
 
-            let mut surface = Self {
-                _d3d_device: d3d_device,
-                swap_chain,
-                dcomp_device,
-                _dcomp_target: dcomp_target,
-                _dcomp_visual: dcomp_visual,
-                d2d_factory_base,
-                _d2d_device: d2d_device,
-                dc,
-                rt,
-                dwrite,
-                brush,
-                round_stroke,
-                grain_brush,
-                specular_stops,
-                bitmap_cache: HashMap::new(),
-                format_cache: HashMap::new(),
-                width_px: w,
-                height_px: h,
-                dpi_scale: scale,
-            };
-            surface.bind_backbuffer()?;
-            Ok(surface)
+            Ok(Self {
+                shared: Rc::new(RefCell::new(SharedGpu {
+                    _d3d_device: d3d_device,
+                    dxgi_device,
+                    dxgi_factory,
+                    dcomp_device,
+                    d2d_factory_base,
+                    _d2d_device: d2d_device,
+                    dc,
+                    rt,
+                    dwrite,
+                    brush,
+                    round_stroke,
+                    grain_brush,
+                    specular_stops,
+                    bitmap_cache: HashMap::new(),
+                    format_cache: HashMap::new(),
+                })),
+            })
         }
     }
 
-    fn bind_backbuffer(&mut self) -> Result<(), String> {
+    pub fn trim(&self) {
+        let g = self.shared.borrow();
         unsafe {
-            self.dc.SetTarget(None);
+            if let Ok(d3) = g.dxgi_device.cast::<IDXGIDevice3>() {
+                d3.Trim();
+            }
+        }
+    }
+
+    pub fn clear_bitmap_cache(&self) {
+        self.shared.borrow_mut().bitmap_cache.clear();
+    }
+
+    pub fn evict_bitmap(&self, key: &str) {
+        self.shared.borrow_mut().bitmap_cache.remove(key);
+    }
+}
+
+pub struct GpuSurface {
+    shared: Rc<RefCell<SharedGpu>>,
+    swap_chain: IDXGISwapChain1,
+    backbuffer: Option<ID2D1Bitmap1>,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+    width_px: u32,
+    height_px: u32,
+    dpi_scale: f32,
+}
+
+impl GpuSurface {
+    pub fn new(
+        ctx: &GpuContext,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi_scale: f32,
+    ) -> Result<Self, String> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        let scale = dpi_scale.clamp(0.5, 4.0);
+
+        let (swap_chain, dcomp_target, dcomp_visual) = {
+            let g = ctx.shared.borrow();
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            unsafe {
+                let swap_chain = g
+                    .dxgi_factory
+                    .CreateSwapChainForComposition(&g.dxgi_device, &sc_desc, None)
+                    .map_err(|e| format!("CreateSwapChainForComposition failed: {}", e))?;
+                let dcomp_target = g
+                    .dcomp_device
+                    .CreateTargetForHwnd(hwnd, true)
+                    .map_err(|e| format!("CreateTargetForHwnd failed: {}", e))?;
+                let dcomp_visual = g
+                    .dcomp_device
+                    .CreateVisual()
+                    .map_err(|e| format!("CreateVisual failed: {}", e))?;
+                dcomp_visual
+                    .SetContent(&swap_chain)
+                    .map_err(|e| e.to_string())?;
+                dcomp_target
+                    .SetRoot(&dcomp_visual)
+                    .map_err(|e| e.to_string())?;
+                g.dcomp_device.Commit().map_err(|e| e.to_string())?;
+                (swap_chain, dcomp_target, dcomp_visual)
+            }
+        };
+
+        let mut surface = Self {
+            shared: Rc::clone(&ctx.shared),
+            swap_chain,
+            backbuffer: None,
+            _dcomp_target: dcomp_target,
+            _dcomp_visual: dcomp_visual,
+            width_px: w,
+            height_px: h,
+            dpi_scale: scale,
+        };
+        surface.bind_backbuffer()?;
+        Ok(surface)
+    }
+
+    fn bind_backbuffer(&mut self) -> Result<(), String> {
+        let g = self.shared.borrow();
+        unsafe {
+            g.dc.SetTarget(None);
             let surface: IDXGISurface = self
                 .swap_chain
                 .GetBuffer(0)
@@ -342,11 +405,11 @@ impl GpuSurface {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 ..Default::default()
             };
-            let target: ID2D1Bitmap1 = self
+            let target: ID2D1Bitmap1 = g
                 .dc
                 .CreateBitmapFromDxgiSurface(&surface, Some(&props))
                 .map_err(|e| format!("CreateBitmapFromDxgiSurface failed: {}", e))?;
-            self.dc.SetTarget(&target);
+            self.backbuffer = Some(target);
             Ok(())
         }
     }
@@ -358,17 +421,20 @@ impl GpuSurface {
         if w == self.width_px && h == self.height_px && (scale - self.dpi_scale).abs() < 0.01 {
             return Ok(());
         }
-        unsafe {
-            self.dc.SetTarget(None);
-            if w != self.width_px || h != self.height_px {
-                self.swap_chain
-                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
-                    .map_err(|e| format!("ResizeBuffers failed: {}", e))?;
-                self.width_px = w;
-                self.height_px = h;
+        self.backbuffer = None;
+        {
+            let g = self.shared.borrow();
+            unsafe {
+                g.dc.SetTarget(None);
+                if w != self.width_px || h != self.height_px {
+                    self.swap_chain
+                        .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
+                        .map_err(|e| format!("ResizeBuffers failed: {}", e))?;
+                    self.width_px = w;
+                    self.height_px = h;
+                }
+                self.dpi_scale = scale;
             }
-            self.dpi_scale = scale;
-            self.dc.SetDpi(96.0 * scale, 96.0 * scale);
         }
         self.bind_backbuffer()
     }
@@ -381,58 +447,70 @@ impl GpuSurface {
     }
 
     pub fn begin_draw(&self) {
+        let g = self.shared.borrow();
         unsafe {
-            self.dc.BeginDraw();
-            self.dc.Clear(Some(&to_d2d_color(Color::TRANSPARENT)));
+            g.dc.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
+            if let Some(ref bb) = self.backbuffer {
+                g.dc.SetTarget(bb);
+            } else {
+                g.dc.SetTarget(None);
+            }
+            g.dc.BeginDraw();
+            g.dc.Clear(Some(&to_d2d_color(Color::TRANSPARENT)));
         }
     }
 
     pub fn end_draw(&self) -> Result<(), String> {
+        let g = self.shared.borrow();
         unsafe {
-            self.dc
-                .EndDraw(None, None)
-                .map_err(|e| format!("EndDraw failed: {}", e))?;
+            let end_res = g.dc.EndDraw(None, None);
+            g.dc.SetTarget(None);
+            end_res.map_err(|e| format!("EndDraw failed: {}", e))?;
             let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
-            let _ = self.dcomp_device.Commit();
+            let _ = g.dcomp_device.Commit();
         }
         Ok(())
     }
 
     pub fn push_clip(&self, rect: Rect) {
+        let g = self.shared.borrow();
         unsafe {
-            self.rt
+            g.rt
                 .PushAxisAlignedClip(&to_d2d_rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
     }
 
     pub fn pop_clip(&self) {
+        let g = self.shared.borrow();
         unsafe {
-            self.rt.PopAxisAlignedClip();
+            g.rt.PopAxisAlignedClip();
         }
     }
 
     pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: Color) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
+            g.brush.SetColor(&to_d2d_color(color));
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_d2d_rect(rect),
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.dc.FillRoundedRectangle(&rr, &self.brush);
+            g.dc.FillRoundedRectangle(&rr, &g.brush);
         }
     }
 
     pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, color: Color, stroke_width: f32) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
+            g.brush.SetColor(&to_d2d_color(color));
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_d2d_rect(rect),
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.dc
-                .DrawRoundedRectangle(&rr, &self.brush, stroke_width, None);
+            g.dc
+                .DrawRoundedRectangle(&rr, &g.brush, stroke_width, None);
         }
     }
 
@@ -443,51 +521,55 @@ impl GpuSurface {
         color: Color,
         stroke_width: f32,
     ) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
+            g.brush.SetColor(&to_d2d_color(color));
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_d2d_rect(rect),
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.dc
-                .DrawRoundedRectangle(&rr, &self.brush, stroke_width, self.round_stroke.as_ref());
+            g.dc
+                .DrawRoundedRectangle(&rr, &g.brush, stroke_width, g.round_stroke.as_ref());
         }
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Color) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
-            self.dc.FillEllipse(
+            g.brush.SetColor(&to_d2d_color(color));
+            g.dc.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
                     radiusX: r,
                     radiusY: r,
                 },
-                &self.brush,
+                &g.brush,
             );
         }
     }
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, color: Color, stroke_width: f32) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
-            self.dc.DrawEllipse(
+            g.brush.SetColor(&to_d2d_color(color));
+            g.dc.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: cx, y: cy },
                     radiusX: r,
                     radiusY: r,
                 },
-                &self.brush,
+                &g.brush,
                 stroke_width,
-                self.round_stroke.as_ref(),
+                g.round_stroke.as_ref(),
             );
         }
     }
 
     pub fn fill_triangle(&self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: Color) {
+        let g = self.shared.borrow();
         unsafe {
-            let Ok(geom) = self.d2d_factory_base.CreatePathGeometry() else {
+            let Ok(geom) = g.d2d_factory_base.CreatePathGeometry() else {
                 return;
             };
             let Ok(sink) = geom.Open() else {
@@ -503,8 +585,8 @@ impl GpuSurface {
             if sink.Close().is_err() {
                 return;
             }
-            self.brush.SetColor(&to_d2d_color(color));
-            self.dc.FillGeometry(&geom, &self.brush, None);
+            g.brush.SetColor(&to_d2d_color(color));
+            g.dc.FillGeometry(&geom, &g.brush, None);
         }
     }
 
@@ -515,6 +597,7 @@ impl GpuSurface {
         top_color: Color,
         bottom_color: Color,
     ) {
+        let g = self.shared.borrow();
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
@@ -527,7 +610,7 @@ impl GpuSurface {
         ];
         unsafe {
             let Ok(coll) =
-                self.rt
+                g.rt
                     .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             else {
                 return;
@@ -542,7 +625,7 @@ impl GpuSurface {
                     y: rect.bottom(),
                 },
             };
-            let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else {
+            let Ok(grad) = g.rt.CreateLinearGradientBrush(&props, None, &coll) else {
                 return;
             };
             let rr = D2D1_ROUNDED_RECT {
@@ -550,17 +633,18 @@ impl GpuSurface {
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.dc.FillRoundedRectangle(&rr, &grad);
+            g.dc.FillRoundedRectangle(&rr, &grad);
         }
     }
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
-            self.dc.DrawLine(
+            g.brush.SetColor(&to_d2d_color(color));
+            g.dc.DrawLine(
                 D2D_POINT_2F { x: x1, y: y1 },
                 D2D_POINT_2F { x: x2, y: y2 },
-                &self.brush,
+                &g.brush,
                 width,
                 None,
             );
@@ -568,14 +652,15 @@ impl GpuSurface {
     }
 
     pub fn draw_line_round(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
-            self.dc.DrawLine(
+            g.brush.SetColor(&to_d2d_color(color));
+            g.dc.DrawLine(
                 D2D_POINT_2F { x: x1, y: y1 },
                 D2D_POINT_2F { x: x2, y: y2 },
-                &self.brush,
+                &g.brush,
                 width,
-                self.round_stroke.as_ref(),
+                g.round_stroke.as_ref(),
             );
         }
     }
@@ -621,29 +706,37 @@ impl GpuSurface {
         // Neutral graphite base
         self.fill_rounded_rect(rect, radius, Color::GLASS_BASE.with_alpha(op));
 
-        // Subtle vertical specular gradient (reuses cached stop collection)
-        if let Some(ref coll) = self.specular_stops {
-            unsafe {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: D2D_POINT_2F {
-                        x: rect.x,
-                        y: rect.y,
-                    },
-                    endPoint: D2D_POINT_2F {
-                        x: rect.x,
-                        y: rect.bottom(),
-                    },
-                };
-                if let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, coll) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: to_d2d_rect(rect),
-                        radiusX: radius,
-                        radiusY: radius,
+        let had_specular = {
+            let g = self.shared.borrow();
+            if let Some(ref coll) = g.specular_stops {
+                unsafe {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F {
+                            x: rect.x,
+                            y: rect.y,
+                        },
+                        endPoint: D2D_POINT_2F {
+                            x: rect.x,
+                            y: rect.bottom(),
+                        },
                     };
-                    self.dc.FillRoundedRectangle(&rr, &grad);
+                    if let Ok(grad) = g.rt.CreateLinearGradientBrush(&props, None, coll) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(rect),
+                            radiusX: radius,
+                            radiusY: radius,
+                        };
+                        g.dc.FillRoundedRectangle(&rr, &grad);
+                        true
+                    } else {
+                        false
+                    }
                 }
+            } else {
+                false
             }
-        } else {
+        };
+        if !had_specular {
             self.fill_linear_gradient_v(
                 rect,
                 radius,
@@ -664,16 +757,19 @@ impl GpuSurface {
         }
 
         // Single-draw-call procedural optical grain perfectly clipped to rounded corners
-        if let Some(ref grain_brush) = self.grain_brush {
-            let inner = rect.inset(0.5);
-            let inner_r = (radius - 0.5).max(0.0);
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(inner),
-                radiusX: inner_r,
-                radiusY: inner_r,
-            };
-            unsafe {
-                self.dc.FillRoundedRectangle(&rr, grain_brush);
+        {
+            let g = self.shared.borrow();
+            if let Some(ref grain_brush) = g.grain_brush {
+                let inner = rect.inset(0.5);
+                let inner_r = (radius - 0.5).max(0.0);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(inner),
+                    radiusX: inner_r,
+                    radiusY: inner_r,
+                };
+                unsafe {
+                    g.dc.FillRoundedRectangle(&rr, grain_brush);
+                }
             }
         }
 
@@ -749,6 +845,7 @@ impl GpuSurface {
         align: TextAlign,
         wrap: bool,
     ) -> Option<IDWriteTextFormat> {
+        let mut g = self.shared.borrow_mut();
         let kind_key = match kind {
             FontKind::DisplayBold => 0,
             FontKind::DisplaySemiBold => 1,
@@ -764,7 +861,7 @@ impl GpuSurface {
             TextAlign::Right => 2,
         };
         let key = (kind_key, size_key, align_key, wrap);
-        if let Some(fmt) = self.format_cache.get(&key) {
+        if let Some(fmt) = g.format_cache.get(&key) {
             return Some(fmt.clone());
         }
 
@@ -780,7 +877,7 @@ impl GpuSurface {
         let family_w = to_wide(family);
         let locale_w = to_wide("es-ES");
         unsafe {
-            let fmt = self
+            let fmt = g
                 .dwrite
                 .CreateTextFormat(
                     PCWSTR(family_w.as_ptr()),
@@ -814,14 +911,14 @@ impl GpuSurface {
                     delimiter: 0,
                     delimiterCount: 0,
                 };
-                if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                if let Ok(ellipsis) = g.dwrite.CreateEllipsisTrimmingSign(&fmt) {
                     let _ = fmt.SetTrimming(&trimming, &ellipsis);
                 }
             }
-            if self.format_cache.len() >= 96 {
-                self.format_cache.clear();
+            if g.format_cache.len() >= MAX_FORMAT_CACHE {
+                g.format_cache.clear();
             }
-            self.format_cache.insert(key, fmt.clone());
+            g.format_cache.insert(key, fmt.clone());
             Some(fmt)
         }
     }
@@ -842,14 +939,15 @@ impl GpuSurface {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
+            g.brush.SetColor(&to_d2d_color(color));
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            self.dc.DrawText(
+            g.dc.DrawText(
                 &wide,
                 &fmt,
                 &to_d2d_rect(rect),
-                &self.brush,
+                &g.brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
@@ -872,14 +970,15 @@ impl GpuSurface {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
+            g.brush.SetColor(&to_d2d_color(color));
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            self.dc.DrawText(
+            g.dc.DrawText(
                 &wide,
                 &fmt,
                 &to_d2d_rect(rect),
-                &self.brush,
+                &g.brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
@@ -903,13 +1002,14 @@ impl GpuSurface {
             return;
         };
         let wide: Vec<u16> = text.encode_utf16().collect();
+        let g = self.shared.borrow();
         unsafe {
-            self.brush.SetColor(&to_d2d_color(color));
-            self.dc.DrawText(
+            g.brush.SetColor(&to_d2d_color(color));
+            g.dc.DrawText(
                 &wide,
                 &fmt,
                 &to_d2d_rect(rect),
-                &self.brush,
+                &g.brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
@@ -917,13 +1017,14 @@ impl GpuSurface {
     }
 
     fn ensure_bitmap_uploaded(&mut self, key: &str, bmp: &BgraBitmap) -> Option<ID2D1Bitmap1> {
+        let mut g = self.shared.borrow_mut();
         if bmp.width == 0
             || bmp.height == 0
             || bmp.pixels.len() < (bmp.width * bmp.height * 4) as usize
         {
             return None;
         }
-        if !self.bitmap_cache.contains_key(key) {
+        if !g.bitmap_cache.contains_key(key) {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -939,25 +1040,26 @@ impl GpuSurface {
             };
             let pitch = bmp.width * 4;
             let created = unsafe {
-                self.dc
+                g.dc
                     .CreateBitmap(size, Some(bmp.pixels.as_ptr() as *const _), pitch, &props)
             };
             if let Ok(d2d_bmp) = created {
-                if self.bitmap_cache.len() >= 192 {
-                    self.bitmap_cache.clear();
+                if g.bitmap_cache.len() >= MAX_GPU_BITMAP_CACHE {
+                    g.bitmap_cache.clear();
                 }
-                self.bitmap_cache.insert(key.to_string(), d2d_bmp);
+                g.bitmap_cache.insert(key.to_string(), d2d_bmp);
             }
         }
-        self.bitmap_cache.get(key).cloned()
+        g.bitmap_cache.get(key).cloned()
     }
 
     pub fn draw_bgra_bitmap(&mut self, key: &str, bmp: &BgraBitmap, dest: Rect, opacity: f32) {
         let Some(d2d_bmp) = self.ensure_bitmap_uploaded(key, bmp) else {
             return;
         };
+        let g = self.shared.borrow();
         unsafe {
-            self.dc.DrawBitmap(
+            g.dc.DrawBitmap(
                 &d2d_bmp,
                 Some(&to_d2d_rect(dest)),
                 opacity.clamp(0.0, 1.0),
@@ -987,11 +1089,19 @@ impl GpuSurface {
             interpolationMode:
                 windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
         };
+        let brush_opt = unsafe {
+            self.shared
+                .borrow()
+                .dc
+                .CreateBitmapBrush(&d2d_bmp, Some(&bb_props), None)
+                .ok()
+        };
+        let Some(brush) = brush_opt else {
+            self.draw_bgra_bitmap(key, bmp, dest, opacity);
+            return;
+        };
+        let g = self.shared.borrow();
         unsafe {
-            let Ok(brush) = self.dc.CreateBitmapBrush(&d2d_bmp, Some(&bb_props), None) else {
-                self.draw_bgra_bitmap(key, bmp, dest, opacity);
-                return;
-            };
             brush.SetOpacity(opacity.clamp(0.0, 1.0));
             let transform = windows::Foundation::Numerics::Matrix3x2 {
                 M11: sx,
@@ -1007,7 +1117,7 @@ impl GpuSurface {
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.dc.FillRoundedRectangle(&rr, &brush);
+            g.dc.FillRoundedRectangle(&rr, &brush);
         }
     }
 }

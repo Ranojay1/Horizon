@@ -185,11 +185,7 @@ pub fn upcoming_events_for_today(events: &[CalendarEvent], limit: usize) -> Vec<
 pub async fn fetch_calendar_events(
     sources: Vec<CalendarSource>,
 ) -> Result<Vec<CalendarEvent>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Horizon-Native/0.1")
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::http_client()?;
 
     let mut all_events = Vec::new();
     let mut errors = Vec::new();
