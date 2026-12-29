@@ -116,6 +116,9 @@ pub struct ZenithView {
     pub notif_scroll: f32,
     pub shelf_scroll: f32,
     pub chat_scroll: f32,
+    pub chat_max_scroll: f32,
+    pub chat_auto_bottom: bool,
+    pub chat_last_content_len: usize,
     pub chat_input: String,
     pub chat_focused: bool,
     wheel_accum: f32,
@@ -155,6 +158,9 @@ impl ZenithView {
             notif_scroll: 0.0,
             shelf_scroll: 0.0,
             chat_scroll: 0.0,
+            chat_max_scroll: 0.0,
+            chat_auto_bottom: true,
+            chat_last_content_len: 0,
             chat_input: String::new(),
             chat_focused: false,
             wheel_accum: 0.0,
@@ -222,8 +228,10 @@ impl ZenithView {
                     self.shelf_scroll = (self.shelf_scroll - delta * 28.0).max(0.0);
                     return true;
                 }
-                ZenithTab::Chat if snap.agy.messages.len() > 3 => {
-                    self.chat_scroll = (self.chat_scroll - delta * 28.0).max(0.0);
+                ZenithTab::Chat if self.chat_max_scroll > 1.0 => {
+                    self.chat_scroll =
+                        (self.chat_scroll - delta * 34.0).clamp(0.0, self.chat_max_scroll);
+                    self.chat_auto_bottom = self.chat_scroll >= self.chat_max_scroll - 8.0;
                     return true;
                 }
                 _ => {}

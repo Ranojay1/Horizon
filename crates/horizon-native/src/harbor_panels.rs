@@ -132,9 +132,25 @@ pub fn render_launcher(
         } else {
             snap.agy.quick_reply.clone()
         };
+        let reply_area = Rect::new(
+            panel.x + pad + 6.0,
+            list_top + 4.0,
+            panel.w - pad * 2.0 - 20.0,
+            (panel.bottom() - 68.0 - list_top).max(40.0),
+        );
+        let text_h = gpu.measure_text_wrapped_height(&reply, reply_area.w, 12.0, FontKind::Body);
+        view.agy_quick_max_scroll = (text_h - reply_area.h).max(0.0);
+        view.agy_quick_scroll = view.agy_quick_scroll.clamp(0.0, view.agy_quick_max_scroll);
+
+        gpu.push_clip(reply_area);
         gpu.draw_text_wrapped(
             &reply,
-            Rect::new(panel.x + pad + 6.0, list_top + 6.0, panel.w - pad * 2.0 - 12.0, panel.bottom() - list_top - 40.0),
+            Rect::new(
+                reply_area.x,
+                reply_area.y - view.agy_quick_scroll,
+                reply_area.w,
+                text_h + 8.0,
+            ),
             12.0,
             if snap.agy.quick_reply.is_empty() {
                 Color::TEXT_MUTED.with_alpha(prog)
@@ -144,6 +160,20 @@ pub fn render_launcher(
             FontKind::Body,
             TextAlign::Left,
         );
+        gpu.pop_clip();
+
+        if view.agy_quick_max_scroll > 1.0 {
+            let track_r = Rect::new(panel.right() - 8.0, reply_area.y + 2.0, 3.0, reply_area.h - 4.0);
+            gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+            let thumb_h = (track_r.h * (reply_area.h / text_h)).clamp(20.0, track_r.h);
+            let frac = (view.agy_quick_scroll / view.agy_quick_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
+            gpu.fill_rounded_rect(
+                Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
+                1.5,
+                Color::rgba(1.0, 1.0, 1.0, 0.34 * prog),
+            );
+        }
     } else {
         let list_bottom = panel.bottom() - 66.0;
         let has_scrollbar = view.search_results.len() > LAUNCHER_VISIBLE_ROWS;

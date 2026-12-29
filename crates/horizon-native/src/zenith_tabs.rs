@@ -1416,16 +1416,59 @@ pub fn render_chat_tab(
             TextAlign::Center,
         );
     } else {
+        let base_w = area.w - 8.0;
+        let pad_in = 8.0;
+        let mut heights: Vec<(f32, f32)> = Vec::with_capacity(snap.agy.messages.len());
+        let mut total_h = 0.0f32;
+        for msg in &snap.agy.messages {
+            let is_user = msg.role == "user";
+            let bw = if is_user { base_w * 0.78 } else { base_w * 0.96 };
+            let text_h =
+                gpu.measure_text_wrapped_height(&msg.text, bw - pad_in * 2.0, 11.0, FontKind::Body);
+            let bh = text_h + pad_in * 2.0;
+            heights.push((bw, bh));
+            total_h += bh + 6.0 + msg.actions.len() as f32 * 26.0;
+        }
+        let streaming_h = if snap.agy.streaming {
+            let st_txt = if !snap.agy.partial_text.is_empty() {
+                snap.agy.partial_text.as_str()
+            } else {
+                snap.agy.status.as_deref().unwrap_or("Pensando…")
+            };
+            let sw = base_w * 0.96;
+            let text_h =
+                gpu.measure_text_wrapped_height(st_txt, sw - pad_in * 2.0, 11.0, FontKind::Body);
+            let sh = (text_h + pad_in * 2.0).max(34.0);
+            total_h += sh + 4.0;
+            Some((sw, sh, st_txt))
+        } else {
+            None
+        };
+
+        view.chat_max_scroll = (total_h - area.h).max(0.0);
+        let content_sig = snap.agy.messages.len() * 10_000
+            + snap.agy.messages.last().map(|m| m.text.len()).unwrap_or(0)
+            + snap.agy.partial_text.len();
+        if content_sig != view.chat_last_content_len {
+            if view.chat_auto_bottom {
+                view.chat_scroll = view.chat_max_scroll;
+            }
+            view.chat_last_content_len = content_sig;
+        }
+        view.chat_scroll = view.chat_scroll.clamp(0.0, view.chat_max_scroll);
+
         gpu.push_clip(area);
         let mut my = area.y - view.chat_scroll;
         for (mi, msg) in snap.agy.messages.iter().enumerate() {
             let is_user = msg.role == "user";
-            let lines = (msg.text.chars().count() / 56).clamp(1, 5) as f32;
-            let bh = 16.0 + lines * 15.0;
-            let bw = if is_user { area.w * 0.78 } else { area.w * 0.92 };
-            let bx = if is_user { area.right() - bw } else { area.x };
+            let (bw, bh) = heights[mi];
+            let bx = if is_user {
+                area.x + base_w - bw
+            } else {
+                area.x
+            };
             let bubble = Rect::new(bx, my, bw, bh);
-            if bubble.bottom() >= area.y - 40.0 && bubble.y <= area.bottom() + 20.0 {
+            if bubble.bottom() >= area.y - 20.0 && bubble.y <= area.bottom() + 20.0 {
                 gpu.fill_rounded_rect(
                     bubble,
                     10.0,
@@ -1439,7 +1482,7 @@ pub fn render_chat_tab(
                 );
                 gpu.draw_text_wrapped(
                     &msg.text,
-                    bubble.inset(8.0),
+                    bubble.inset(pad_in),
                     11.0,
                     Color::TEXT_PRIMARY.with_alpha(0.95 * a),
                     FontKind::Body,
@@ -1449,45 +1492,64 @@ pub fn render_chat_tab(
             my += bh + 6.0;
             for (ai, act) in msg.actions.iter().enumerate() {
                 let ar = Rect::new(area.x, my, 190.0, 22.0);
-                gpu.fill_rounded_rect(
-                    ar,
-                    8.0,
-                    if act.executed {
-                        Color::OK.with_alpha(0.22 * a)
+                if ar.bottom() >= area.y && ar.y <= area.bottom() {
+                    gpu.fill_rounded_rect(
+                        ar,
+                        8.0,
+                        if act.executed {
+                            Color::OK.with_alpha(0.22 * a)
+                        } else {
+                            Color::from_rgb_f32(snap.accent.rgb, 0.30 * a)
+                        },
+                    );
+                    let lbl = if act.executed {
+                        format!("✓ {}", act.label)
                     } else {
-                        Color::from_rgb_f32(snap.accent.rgb, 0.30 * a)
-                    },
-                );
-                let lbl = if act.executed {
-                    format!("✓ {}", act.label)
-                } else {
-                    format!("Ejecutar: {}", act.label)
-                };
-                gpu.draw_text(&lbl, ar, 9.8, Color::TEXT_PRIMARY.with_alpha(a), FontKind::BodyMedium, TextAlign::Center);
-                if !act.executed {
-                    view.hit_map.push(ar, ZenithAction::ChatRunAction(mi, ai));
+                        format!("Ejecutar: {}", act.label)
+                    };
+                    gpu.draw_text(
+                        &lbl,
+                        ar,
+                        9.8,
+                        Color::TEXT_PRIMARY.with_alpha(a),
+                        FontKind::BodyMedium,
+                        TextAlign::Center,
+                    );
+                    if !act.executed {
+                        view.hit_map.push(ar, ZenithAction::ChatRunAction(mi, ai));
+                    }
                 }
                 my += 26.0;
             }
         }
-        if snap.agy.streaming {
-            let st_txt = if !snap.agy.partial_text.is_empty() {
-                snap.agy.partial_text.as_str()
-            } else {
-                snap.agy.status.as_deref().unwrap_or("Pensando…")
-            };
-            let br = Rect::new(area.x, my, area.w * 0.92, 44.0);
-            gpu.fill_rounded_rect(br, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.05 * a));
-            gpu.draw_text_wrapped(
-                st_txt,
-                br.inset(8.0),
-                11.0,
-                Color::TEXT_SECONDARY.with_alpha(a),
-                FontKind::Body,
-                TextAlign::Left,
-            );
+        if let Some((sw, sh, st_txt)) = streaming_h {
+            let br = Rect::new(area.x, my, sw, sh);
+            if br.bottom() >= area.y - 20.0 && br.y <= area.bottom() + 20.0 {
+                gpu.fill_rounded_rect(br, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.05 * a));
+                gpu.draw_text_wrapped(
+                    st_txt,
+                    br.inset(pad_in),
+                    11.0,
+                    Color::TEXT_SECONDARY.with_alpha(a),
+                    FontKind::Body,
+                    TextAlign::Left,
+                );
+            }
         }
         gpu.pop_clip();
+
+        if view.chat_max_scroll > 1.0 {
+            let track_r = Rect::new(area.right() - 4.0, area.y + 2.0, 3.0, area.h - 4.0);
+            gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
+            let thumb_h = (track_r.h * (area.h / total_h)).clamp(20.0, track_r.h);
+            let frac = (view.chat_scroll / view.chat_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
+            gpu.fill_rounded_rect(
+                Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
+                1.5,
+                Color::rgba(1.0, 1.0, 1.0, 0.34 * a),
+            );
+        }
     }
 
     // Input bar

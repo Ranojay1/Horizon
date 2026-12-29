@@ -38,8 +38,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -983,6 +983,34 @@ impl GpuSurface {
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    pub fn measure_text_wrapped_height(
+        &mut self,
+        text: &str,
+        max_width: f32,
+        size: f32,
+        kind: FontKind,
+    ) -> f32 {
+        let min_h = (size * 1.35).max(14.0);
+        if text.is_empty() || max_width <= 1.0 {
+            return min_h;
+        }
+        let Some(fmt) = self.get_text_format(kind, size, TextAlign::Left, true) else {
+            return min_h;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let g = self.shared.borrow();
+        unsafe {
+            let Ok(layout) = g.dwrite.CreateTextLayout(&wide, &fmt, max_width, 16384.0) else {
+                return min_h;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_err() {
+                return min_h;
+            }
+            metrics.height.ceil().max(min_h)
         }
     }
 

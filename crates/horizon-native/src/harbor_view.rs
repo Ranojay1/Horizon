@@ -150,6 +150,8 @@ pub struct HarborView {
     pub settings_tab: SettingsTab,
     pub settings_scroll: f32,
     pub settings_max_scroll: f32,
+    pub agy_quick_scroll: f32,
+    pub agy_quick_max_scroll: f32,
     pub active_settings_field: Option<SettingsField>,
     pub weather_city_input: String,
     pub calendar_url_input: String,
@@ -205,6 +207,8 @@ impl HarborView {
             settings_tab: SettingsTab::General,
             settings_scroll: 0.0,
             settings_max_scroll: 0.0,
+            agy_quick_scroll: 0.0,
+            agy_quick_max_scroll: 0.0,
             active_settings_field: None,
             weather_city_input: String::new(),
             calendar_url_input: String::new(),
@@ -291,6 +295,8 @@ impl HarborView {
             self.query.clear();
             self.selected_idx = 0;
             self.launcher_scroll = 0;
+            self.agy_quick_scroll = 0.0;
+            self.agy_quick_max_scroll = 0.0;
             self.selection_y.snap(0.0);
             self.refresh_search(snap);
             if instant {
@@ -412,11 +418,13 @@ impl HarborView {
             self.query.pop();
             self.selected_idx = 0;
             self.launcher_scroll = 0;
+            self.agy_quick_scroll = 0.0;
             self.refresh_search(snap);
         } else if !ch.is_control() && self.query.len() < 120 {
             self.query.push(ch);
             self.selected_idx = 0;
             self.launcher_scroll = 0;
+            self.agy_quick_scroll = 0.0;
             self.refresh_search(snap);
         }
     }
@@ -440,6 +448,17 @@ impl HarborView {
             let next = (self.settings_scroll - delta * 36.0).clamp(0.0, self.settings_max_scroll);
             if (next - self.settings_scroll).abs() > 0.5 {
                 self.settings_scroll = next;
+                return true;
+            }
+            return false;
+        }
+        if self.panel == HarborPanel::Launcher
+            && self.is_agy_query()
+            && self.agy_quick_max_scroll > 0.0
+        {
+            let next = (self.agy_quick_scroll - delta * 36.0).clamp(0.0, self.agy_quick_max_scroll);
+            if (next - self.agy_quick_scroll).abs() > 0.5 {
+                self.agy_quick_scroll = next;
                 return true;
             }
             return false;

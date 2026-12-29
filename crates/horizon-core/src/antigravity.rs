@@ -88,6 +88,7 @@ struct ActiveWorker {
     stdin: ChildStdin,
     model: String,
     conversation_id: Arc<AsyncMutex<Option<String>>>,
+    active_tx: Arc<Mutex<mpsc::UnboundedSender<AgyStreamEvent>>>,
     system_primed: bool,
     stopped: Arc<AtomicBool>,
 }
@@ -373,8 +374,16 @@ async fn spawn_worker(
     let stdout = child.stdout.take().ok_or("No stdout from agy")?;
     let conv_id = Arc::new(AsyncMutex::new(None));
     let conv_ref = Arc::clone(&conv_id);
+    let active_tx = Arc::new(Mutex::new(tx));
+    let tx_ref = Arc::clone(&active_tx);
     let stopped = Arc::new(AtomicBool::new(false));
     let stopped_ref = Arc::clone(&stopped);
+
+    let emit = move |ev: AgyStreamEvent| {
+        if let Ok(sender) = tx_ref.lock() {
+            let _ = sender.send(ev);
+        }
+    };
 
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
@@ -390,7 +399,7 @@ async fn spawn_worker(
                 "init" => {
                     if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
                         *conv_ref.lock().await = Some(cid.to_string());
-                        let _ = tx.send(AgyStreamEvent::Init {
+                        emit(AgyStreamEvent::Init {
                             conversation_id: cid.to_string(),
                         });
                     }
@@ -401,7 +410,7 @@ async fn spawn_worker(
                         let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
                         if st == "user_input" {
                             partial.clear();
-                            let _ = tx.send(AgyStreamEvent::Status {
+                            emit(AgyStreamEvent::Status {
                                 text: "Pensando…".to_string(),
                             });
                         } else if st == "tool" && state == "ACTIVE" {
@@ -409,7 +418,7 @@ async fn spawn_worker(
                                 .get("tool_name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("herramienta");
-                            let _ = tx.send(AgyStreamEvent::Status {
+                            emit(AgyStreamEvent::Status {
                                 text: friendly_tool_status(tool),
                             });
                         } else if st == "agent_response"
@@ -417,7 +426,7 @@ async fn spawn_worker(
                             && !delta.is_empty()
                         {
                             partial.push_str(delta);
-                            let _ = tx.send(AgyStreamEvent::Delta {
+                            emit(AgyStreamEvent::Delta {
                                 text: delta.to_string(),
                             });
                         }
@@ -440,7 +449,7 @@ async fn spawn_worker(
                             .and_then(|v| v.as_str())
                             .unwrap_or("Error en Antigravity")
                             .to_string();
-                        let _ = tx.send(AgyStreamEvent::Error { message: msg });
+                        emit(AgyStreamEvent::Error { message: msg });
                     } else {
                         let full = res
                             .and_then(|r| r.get("response"))
@@ -448,7 +457,7 @@ async fn spawn_worker(
                             .map(ToString::to_string)
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| std::mem::take(&mut partial));
-                        let _ = tx.send(AgyStreamEvent::Done {
+                        emit(AgyStreamEvent::Done {
                             full_text: full,
                             conversation_id: cid,
                         });
@@ -465,6 +474,7 @@ async fn spawn_worker(
         stdin,
         model: model.to_string(),
         conversation_id: conv_id,
+        active_tx,
         system_primed: false,
         stopped,
     })
@@ -495,6 +505,9 @@ pub async fn send_prompt(
 
     let write_res = {
         let worker = slot.as_mut().ok_or("No agy worker")?;
+        if let Ok(mut sender) = worker.active_tx.lock() {
+            *sender = tx.clone();
+        }
         let content = if !worker.system_primed {
             worker.system_primed = true;
             format!("{}\n\nUsuario: {}", HORIZON_SYSTEM_PROMPT, prompt)
