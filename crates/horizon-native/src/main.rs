@@ -38,15 +38,17 @@ fn run_windows_app() -> Result<(), String> {
         get_discord_voice_state, is_discord_connected, reconnect_discord_rpc,
     };
     use horizon_core::hotkey::{HotkeyEvent, set_launcher_hotkey, start_hotkey_listener};
+    use horizon_core::icons::{get_cached_icon, get_icon_for_path_with_key};
     use horizon_core::launcher::{
         SearchEntryKind, get_installed_apps, get_pinned_apps, read_clipboard_text,
         write_clipboard_text,
     };
     use horizon_core::media::{ParsedLyrics, fetch_lyrics, get_media_state, media_control, media_seek};
     use horizon_core::notifications::{
-        PolledNotification, get_dnd, get_latest_notification_id, get_notification_history,
-        incoming_calls_suppressed, notification_exists, notifications_enabled,
-        poll_new_notifications, set_dnd, set_notifications_enabled, suppress_incoming_calls_for_ms,
+        PolledNotification, clear_all_notifications, dismiss_notification, get_dnd,
+        get_latest_notification_id, get_notification_history, incoming_calls_suppressed,
+        notification_exists, notifications_enabled, poll_new_notifications, set_dnd,
+        set_notifications_enabled, suppress_incoming_calls_for_ms,
     };
     use horizon_core::phone_link::{
         get_phone_link_apps, get_phone_link_state, open_phone_link_uri,
@@ -76,6 +78,7 @@ fn run_windows_app() -> Result<(), String> {
         OverlayWindow, WindowEvent, drain_events, enable_per_monitor_dpi_v2, is_left_mouse_down,
         primary_monitor_rect, pump_messages, register_overlay_class,
     };
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
@@ -647,6 +650,7 @@ fn run_windows_app() -> Result<(), String> {
     let mut last_trim_at = Instant::now();
     let mut prev_z_expanded = false;
     let mut prev_h_panel_open = false;
+    let mut launcher_icons_requested: HashSet<String> = HashSet::new();
 
     while running {
         pump_messages();
@@ -659,12 +663,14 @@ fn run_windows_app() -> Result<(), String> {
 
         let mut z_had_event = false;
         let mut h_had_event = false;
+        let mut suppress_outside_close = false;
 
         while let Ok(HotkeyEvent::ToggleLauncher) = hk_rx.try_recv() {
             let opened = harbor_view.toggle_launcher(&snap, true);
             harbor_win.set_activatable(opened);
             if opened {
                 harbor_win.set_click_through(false);
+                suppress_outside_close = true;
             }
             h_had_event = true;
         }
@@ -755,11 +761,16 @@ fn run_windows_app() -> Result<(), String> {
                     CMD_OPEN_LAUNCHER => {
                         let opened = harbor_view.toggle_launcher(&snap, false);
                         harbor_win.set_activatable(opened);
+                        if opened {
+                            suppress_outside_close = true;
+                        }
                         h_had_event = true;
                     }
                     CMD_OPEN_SETTINGS => {
                         harbor_view.open_settings(&snap);
                         harbor_win.set_activatable(true);
+                        harbor_win.reinforce_topmost();
+                        suppress_outside_close = true;
                         h_had_event = true;
                     }
                     CMD_TOGGLE_ZENITH => {
@@ -941,6 +952,32 @@ fn run_windows_app() -> Result<(), String> {
                                     }
                                     ZenithAction::RefreshNotifications => {
                                         notif_refresh_notify.notify_one();
+                                    }
+                                    ZenithAction::DismissNotification(id) => {
+                                        dismiss_notification(id);
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            let mut list = (*g.notifications).clone();
+                                            list.retain(|n| n.id != id);
+                                            g.notifications = Arc::new(list);
+                                            snap.notifications = Arc::clone(&g.notifications);
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
+                                    }
+                                    ZenithAction::ClearNotifications => {
+                                        let max_id = snap
+                                            .notifications
+                                            .iter()
+                                            .map(|n| n.id)
+                                            .max()
+                                            .unwrap_or(0);
+                                        clear_all_notifications(max_id);
+                                        if let Ok(mut g) = shared_snap.lock() {
+                                            g.notifications = Arc::new(Vec::new());
+                                            g.unread_notifs = 0;
+                                            snap.notifications = Arc::clone(&g.notifications);
+                                            snap.unread_notifs = 0;
+                                        }
+                                        zenith_gen.fetch_add(1, Ordering::Release);
                                     }
                                     ZenithAction::ClickNotification(idx) => {
                                         if let Some(n) = snap.notifications.get(idx) {
@@ -1131,7 +1168,10 @@ fn run_windows_app() -> Result<(), String> {
                                     ZenithAction::OpenSettings => {
                                         harbor_view.open_settings(&snap);
                                         harbor_win.set_activatable(true);
+                                        harbor_win.reinforce_topmost();
+                                        suppress_outside_close = true;
                                         h_had_event = true;
+                                        harbor_gen.fetch_add(1, Ordering::Release);
                                     }
                                     ZenithAction::PanelBg
                                     | ZenithAction::ToggleExpand
@@ -1303,6 +1343,9 @@ fn run_windows_app() -> Result<(), String> {
                                         harbor_gen.fetch_add(1, Ordering::Release);
                                     }
                                     HarborAction::ShowDesktop => toggle_show_desktop(),
+                                    HarborAction::OpenPowerSettings => {
+                                        let _ = launch_app("ms-settings:powersleep", false);
+                                    }
                                     HarborAction::DockWindow(wh) => {
                                         harbor_view.close_panel();
                                         if snap.config.minimize_on_click {
@@ -1823,6 +1866,8 @@ fn run_windows_app() -> Result<(), String> {
         if lbutton_down
             && !was_lbutton_down
             && !h_interactive
+            && !z_interactive
+            && !suppress_outside_close
             && (harbor_view.panel != HarborPanel::None || harbor_view.context_menu.is_some())
         {
             harbor_view.close_panel();
@@ -1928,6 +1973,49 @@ fn run_windows_app() -> Result<(), String> {
                 }
             });
         }
+        if harbor_view.panel == HarborPanel::Launcher {
+            if launcher_icons_requested.len() > 256 {
+                launcher_icons_requested.clear();
+            }
+            let mut batch: Vec<(String, Option<String>, String)> = Vec::new();
+            for entry in harbor_view.search_results.iter().take(9) {
+                if let SearchEntryKind::App {
+                    ref path,
+                    ref target_exe,
+                    ref icon_key,
+                } = entry.kind
+                    && get_cached_icon(icon_key).is_none()
+                    && launcher_icons_requested.insert(icon_key.clone())
+                {
+                    batch.push((path.clone(), target_exe.clone(), icon_key.clone()));
+                }
+            }
+            if !batch.is_empty() {
+                let h_gen_ic = Arc::clone(&harbor_gen);
+                rt.spawn(async move {
+                    let loaded_any = tokio::task::spawn_blocking(move || {
+                        let mut any = false;
+                        for (path, target_exe, icon_key) in batch {
+                            if get_icon_for_path_with_key(
+                                &path,
+                                target_exe.as_deref(),
+                                &icon_key,
+                            )
+                            .is_some()
+                            {
+                                any = true;
+                            }
+                        }
+                        any
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if loaded_any {
+                        h_gen_ic.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+        }
         if harbor_view.panel == HarborPanel::PhoneLink
             && !phone_apps_loaded.swap(true, Ordering::AcqRel)
         {
@@ -1967,6 +2055,7 @@ fn run_windows_app() -> Result<(), String> {
         }
 
         // Dynamic swap-chain resizing (saves ~80% VRAM/RAM when bars are compact or hidden)
+        let mut did_resize = false;
         let desired_z_logical_h = if z_now_hidden && !z_anim {
             16.0
         } else if zenith_view.expanded || zenith_view.height.value > 62.0 {
@@ -1982,6 +2071,7 @@ fn run_windows_app() -> Result<(), String> {
             zenith_win.set_bounds(nmx + ((nmw as i32 - zw as i32) / 2), nmy, zw, zh);
             let _ = zenith_gpu.resize(zw, zh, zs);
             cur_z_logical_h = desired_z_logical_h;
+            did_resize = true;
         }
 
         let desired_h_logical_h = if h_now_hidden && !h_anim {
@@ -2007,12 +2097,18 @@ fn run_windows_app() -> Result<(), String> {
             );
             let _ = harbor_gpu.resize(hw, hh, hs);
             cur_h_logical_h = desired_h_logical_h;
+            did_resize = true;
+        }
+        if did_resize {
+            last_frame = Instant::now();
         }
 
+        let mut presented = false;
         if zenith_dirty && snap.config.show_zenith && cur_z_logical_h > 20.0 {
             zenith_gpu.begin_draw();
             zenith_view.render(&mut zenith_gpu, &snap);
             let _ = zenith_gpu.end_draw();
+            presented = true;
             last_z_gen = cur_z_gen;
             last_second_shown = cur_sec;
             last_minute_shown = cur_min;
@@ -2022,6 +2118,7 @@ fn run_windows_app() -> Result<(), String> {
             harbor_gpu.begin_draw();
             harbor_view.render(&mut harbor_gpu, &snap, h_cursor);
             let _ = harbor_gpu.end_draw();
+            presented = true;
             last_h_gen = cur_h_gen;
         }
 
@@ -2064,14 +2161,21 @@ fn run_windows_app() -> Result<(), String> {
             .map(|p| p.x >= 0.0 && p.x <= HARBOR_WIN_W && p.y >= 0.0 && p.y <= HARBOR_WIN_H)
             .unwrap_or(false);
         let any_anim = z_anim || h_anim;
-        let sleep_ms = if any_anim || cursor_near_z || cursor_near_h {
-            8
-        } else if z_now_hidden && h_now_hidden {
-            50
+        if any_anim && presented {
+            // Present(1, ...) already paces cleanly to the monitor VSync refresh rate
+            std::thread::yield_now();
         } else {
-            33
-        };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+            let sleep_ms = if any_anim {
+                4
+            } else if cursor_near_z || cursor_near_h {
+                12
+            } else if z_now_hidden && h_now_hidden {
+                50
+            } else {
+                33
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        }
     }
 
     taskbar::restore_native_taskbar();

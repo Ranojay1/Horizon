@@ -24,9 +24,9 @@ impl SpringConfig {
 
     pub const fn dock_mag() -> Self {
         Self {
-            stiffness: 420.0,
-            damping: 32.0,
-            mass: 0.9,
+            stiffness: 460.0,
+            damping: 28.0,
+            mass: 0.82,
         }
     }
 
@@ -40,29 +40,33 @@ impl SpringConfig {
 
     pub const fn suave() -> Self {
         Self {
-            stiffness: 260.0,
-            damping: 32.0,
+            stiffness: 220.0,
+            damping: 26.0,
             mass: 1.0,
         }
     }
 
     pub const fn gelatina() -> Self {
-        Self::apple_quiet()
+        Self {
+            stiffness: 360.0,
+            damping: 24.0,
+            mass: 0.92,
+        }
     }
 
     pub const fn extremo() -> Self {
         Self {
-            stiffness: 420.0,
-            damping: 28.0,
-            mass: 0.95,
+            stiffness: 460.0,
+            damping: 21.0,
+            mass: 0.88,
         }
     }
 
     pub const fn snappy() -> Self {
         Self {
-            stiffness: 520.0,
-            damping: 39.0,
-            mass: 0.85,
+            stiffness: 540.0,
+            damping: 36.0,
+            mass: 0.82,
         }
     }
 
@@ -71,7 +75,7 @@ impl SpringConfig {
             "suave" => Self::suave(),
             "extremo" => Self::extremo(),
             "snappy" => Self::snappy(),
-            _ => Self::apple_quiet(),
+            _ => Self::gelatina(),
         }
     }
 }

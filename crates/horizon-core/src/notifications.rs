@@ -1,14 +1,113 @@
 use crate::sqlite_win::SqliteDb;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
 static SUPPRESS_INCOMING_CALL_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static DND_LOCK: Mutex<()> = Mutex::new(());
+static DISMISSED_CACHE: OnceLock<Mutex<Option<DismissedNotifs>>> = OnceLock::new();
+const MAX_DISMISSED_IDS: usize = 256;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DismissedNotifs {
+    #[serde(default)]
+    cleared_before_id: i64,
+    #[serde(default)]
+    dismissed_ids: Vec<i64>,
+}
+
+fn dismissed_cache() -> &'static Mutex<Option<DismissedNotifs>> {
+    DISMISSED_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn dismissed_file_path() -> Option<PathBuf> {
+    Some(crate::storage::horizon_data_dir()?.join("dismissed-notifications.json"))
+}
+
+fn load_dismissed_locked(slot: &mut Option<DismissedNotifs>) -> &mut DismissedNotifs {
+    if slot.is_none() {
+        let loaded = dismissed_file_path()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice::<DismissedNotifs>(&bytes).ok())
+            .unwrap_or_default();
+        *slot = Some(loaded);
+    }
+    slot.as_mut().unwrap()
+}
+
+fn save_dismissed_state(state: &DismissedNotifs) {
+    let Some(path) = dismissed_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(json) = serde_json::to_vec_pretty(state) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::write(&path, &json);
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::write(&path, &json);
+    }
+}
+
+fn is_dismissed_by(state: &DismissedNotifs, id: i64) -> bool {
+    id <= state.cleared_before_id || state.dismissed_ids.contains(&id)
+}
+
+#[cfg(test)]
+fn filter_dismissed(
+    list: Vec<WindowsNotification>,
+    state: &DismissedNotifs,
+) -> Vec<WindowsNotification> {
+    list.into_iter()
+        .filter(|n| !is_dismissed_by(state, n.id))
+        .collect()
+}
+
+pub fn is_notification_dismissed(id: i64) -> bool {
+    let mut guard = dismissed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let state = load_dismissed_locked(&mut guard);
+    is_dismissed_by(state, id)
+}
+
+pub fn dismiss_notification(id: i64) {
+    let snapshot = {
+        let mut guard = dismissed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let state = load_dismissed_locked(&mut guard);
+        if id > state.cleared_before_id && !state.dismissed_ids.contains(&id) {
+            state.dismissed_ids.push(id);
+            if state.dismissed_ids.len() > MAX_DISMISSED_IDS {
+                let excess = state.dismissed_ids.len() - MAX_DISMISSED_IDS;
+                state.dismissed_ids.drain(0..excess);
+            }
+        }
+        state.clone()
+    };
+    save_dismissed_state(&snapshot);
+}
+
+pub fn clear_all_notifications(max_id: i64) {
+    let snapshot = {
+        let mut guard = dismissed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let state = load_dismissed_locked(&mut guard);
+        if max_id > state.cleared_before_id {
+            state.cleared_before_id = max_id;
+        }
+        state.dismissed_ids.retain(|&id| id > state.cleared_before_id);
+        state.clone()
+    };
+    save_dismissed_state(&snapshot);
+}
 
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 
@@ -620,6 +719,9 @@ pub fn poll_new_notifications(last_id: i64) -> Vec<PolledNotification> {
     let mut out = Vec::new();
     while stmt.step() {
         let id = stmt.col_i64(0);
+        if is_notification_dismissed(id) {
+            continue;
+        }
         let handler_id = stmt.col_i64(1);
         let primary_id = stmt.col_text(2).unwrap_or_else(|| "Windows".to_string());
         let payload = stmt.col_blob(3);
@@ -651,12 +753,17 @@ pub fn get_notification_history(limit: usize) -> Vec<WindowsNotification> {
     ) else {
         return Vec::new();
     };
-    if !stmt.bind_i64(1, limit.clamp(1, 80) as i64) {
+    let desired = limit.clamp(1, 80);
+    let fetch_limit = (desired + 32).min(120) as i64;
+    if !stmt.bind_i64(1, fetch_limit) {
         return Vec::new();
     }
     let mut out = Vec::new();
-    while stmt.step() {
+    while stmt.step() && out.len() < desired {
         let id = stmt.col_i64(0);
+        if is_notification_dismissed(id) {
+            continue;
+        }
         let handler_id = stmt.col_i64(1);
         let primary_id = stmt.col_text(2).unwrap_or_else(|| "Windows".to_string());
         let payload = stmt.col_blob(3);
@@ -712,5 +819,25 @@ mod tests {
         assert_eq!(format_app_name("com.squirrel.Discord.Discord"), "Discord");
         assert_eq!(format_app_name("Microsoft.YourPhone_8wekyb3d8bbwe!App"), "Enlace Móvil");
         assert_eq!(format_app_name("App.WhatsApp.Desktop"), "WhatsApp");
+    }
+
+    #[test]
+    fn filters_dismissed_and_cleared_notifications() {
+        let make = |id: i64| WindowsNotification {
+            id,
+            app: "Test".into(),
+            app_id: "test".into(),
+            title: format!("N{}", id),
+            body: String::new(),
+            avatar_key: None,
+            timestamp_ms: 0,
+        };
+        let state = DismissedNotifs {
+            cleared_before_id: 10,
+            dismissed_ids: vec![12],
+        };
+        let filtered = filter_dismissed(vec![make(9), make(10), make(11), make(12), make(13)], &state);
+        let ids: Vec<i64> = filtered.into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![11, 13]);
     }
 }

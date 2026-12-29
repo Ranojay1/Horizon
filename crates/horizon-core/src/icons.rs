@@ -9,7 +9,7 @@ pub struct BgraBitmap {
     pub pixels: Vec<u8>,
 }
 
-const MAX_ICON_CACHE_ENTRIES: usize = 64;
+const MAX_ICON_CACHE_ENTRIES: usize = 128;
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<BgraBitmap>>>>> = OnceLock::new();
 
@@ -458,7 +458,15 @@ pub fn get_aumid_for_pid(pid: u32) -> Option<String> {
 }
 
 pub fn get_icon_for_path(path: &str) -> Option<Arc<BgraBitmap>> {
-    let key = path.trim().to_ascii_lowercase();
+    get_icon_for_path_with_key(path, None, path)
+}
+
+pub fn get_icon_for_path_with_key(
+    path: &str,
+    fallback_path: Option<&str>,
+    cache_key: &str,
+) -> Option<Arc<BgraBitmap>> {
+    let key = cache_key.trim().to_ascii_lowercase();
     if key.is_empty() {
         return None;
     }
@@ -473,9 +481,18 @@ pub fn get_icon_for_path(path: &str) -> Option<Arc<BgraBitmap>> {
 
     #[cfg(windows)]
     let loaded = win_impl::extract_shell_item_icon(path)
-        .or_else(|| win_impl::extract_shgetfileinfo_icon(path));
+        .or_else(|| win_impl::extract_shgetfileinfo_icon(path))
+        .or_else(|| {
+            fallback_path.and_then(|fb| {
+                win_impl::extract_shell_item_icon(fb)
+                    .or_else(|| win_impl::extract_shgetfileinfo_icon(fb))
+            })
+        });
     #[cfg(not(windows))]
-    let loaded: Option<Arc<BgraBitmap>> = None;
+    let loaded: Option<Arc<BgraBitmap>> = {
+        let _ = (path, fallback_path);
+        None
+    };
 
     cache_insert_bounded(key, loaded.clone());
     loaded

@@ -67,6 +67,8 @@ pub enum ZenithAction {
     StopwatchReset,
     ToggleDnd,
     RefreshNotifications,
+    DismissNotification(i64),
+    ClearNotifications,
     ClickNotification(usize),
     ShelfAddFiles,
     ShelfClear,
@@ -96,6 +98,8 @@ pub struct ZenithView {
     pub y_offset: Spring,
     pub content_alpha: Spring,
     pub tab_offset_x: Spring,
+    pub tab_slide_x: Spring,
+    pub tab_fade: Spring,
     pub cpu_anim: Spring,
     pub ram_anim: Spring,
     pub hover_breath: Spring,
@@ -126,8 +130,10 @@ impl ZenithView {
             width: Spring::new(240.0, cfg),
             height: Spring::new(36.0, cfg),
             y_offset: Spring::new(8.0, cfg),
-            content_alpha: Spring::new(0.0, SpringConfig::snappy()),
+            content_alpha: Spring::new(0.0, SpringConfig::apple_quiet()),
             tab_offset_x: Spring::new(0.0, SpringConfig::snappy()),
+            tab_slide_x: Spring::new(0.0, SpringConfig::snappy()),
+            tab_fade: Spring::new(1.0, SpringConfig::snappy()),
             cpu_anim: Spring::new(0.0, SpringConfig::apple_quiet()),
             ram_anim: Spring::new(0.0, SpringConfig::apple_quiet()),
             hover_breath: Spring::new(0.0, SpringConfig::snappy()),
@@ -166,6 +172,19 @@ impl ZenithView {
             .unwrap_or(false)
     }
 
+    fn switch_tab_animated(&mut self, next: ZenithTab, dir: f32) {
+        if next != self.tab {
+            self.tab = next;
+            self.chat_focused = false;
+            self.tab_slide_x.value = dir * 18.0;
+            self.tab_slide_x.velocity = 0.0;
+            self.tab_slide_x.set_target(0.0);
+            self.tab_fade.value = 0.25;
+            self.tab_fade.velocity = 0.0;
+            self.tab_fade.set_target(1.0);
+        }
+    }
+
     pub fn step_tab(&mut self, snap: &AppSnapshot, dir: isize) {
         let tabs = Self::visible_tabs(snap);
         if tabs.len() <= 1 {
@@ -173,10 +192,7 @@ impl ZenithView {
         }
         let cur = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
         let next = (cur + dir).rem_euclid(tabs.len() as isize) as usize;
-        if tabs[next] != self.tab {
-            self.tab = tabs[next];
-            self.chat_focused = false;
-        }
+        self.switch_tab_animated(tabs[next], if dir >= 0 { 1.0 } else { -1.0 });
     }
 
     pub fn handle_wheel(&mut self, delta: f32, snap: &AppSnapshot, cursor: Option<Point>) -> bool {
@@ -221,6 +237,8 @@ impl ZenithView {
             || !self.y_offset.is_settled_eps(0.1)
             || !self.content_alpha.is_settled_eps(0.005)
             || !self.tab_offset_x.is_settled_eps(0.1)
+            || !self.tab_slide_x.is_settled_eps(0.1)
+            || !self.tab_fade.is_settled_eps(0.005)
             || !self.cpu_anim.is_settled_eps(0.05)
             || !self.ram_anim.is_settled_eps(0.05)
             || !self.hover_breath.is_settled_eps(0.05)
@@ -353,7 +371,7 @@ impl ZenithView {
         self.height.step(dt);
         self.y_offset.step(dt);
 
-        let alpha_target = if self.expanded && self.height.value > 130.0 {
+        let alpha_target = if self.expanded && self.height.value > 95.0 {
             1.0
         } else {
             0.0
@@ -369,6 +387,8 @@ impl ZenithView {
         self.tab_offset_x
             .set_target(tab_pos as f32 * (TAB_BTN_SZ + TAB_GAP));
         self.tab_offset_x.step(dt);
+        self.tab_slide_x.step(dt);
+        self.tab_fade.step(dt);
 
         self.cpu_anim.set_target(snap.stats.cpu_percent as f32);
         self.ram_anim.set_target(snap.stats.ram_percent as f32);
@@ -417,7 +437,8 @@ impl ZenithView {
                 self.expanded = !self.expanded;
             }
             ZenithAction::SelectTab(t) => {
-                self.tab = t;
+                let dir = if (t as u8) >= (self.tab as u8) { 1.0 } else { -1.0 };
+                self.switch_tab_animated(t, dir);
             }
             ZenithAction::MediaSeek => {
                 if let Some(rect) = self.last_scrubber_rect {
@@ -456,11 +477,8 @@ impl ZenithView {
 
         let pill = Rect::new(x, y, w, h);
         self.last_pill_rect = pill;
-        let radius = if self.height.value > 54.0 {
-            22.0
-        } else {
-            h * 0.5
-        };
+        let expand_t = ((self.height.value - 36.0) / (EXPANDED_H - 36.0)).clamp(0.0, 1.0);
+        let radius = (h * 0.5) * (1.0 - expand_t) + 22.0 * expand_t;
 
         let tint_rgb = if snap.media.has_session
             && let Some(rgb) = snap.media.accent_rgb
@@ -884,20 +902,21 @@ impl ZenithView {
         gpu.draw_hairline_h(pill.x + pad, pill.right() - pad, header_line_y);
 
         let body = Rect::new(
-            pill.x + pad,
+            pill.x + pad + self.tab_slide_x.value,
             header_line_y + 12.0,
             pill.w - pad * 2.0,
             pill.bottom() - header_line_y - pad - 12.0,
         );
+        let tab_a = (a * self.tab_fade.value.clamp(0.0, 1.0)).clamp(0.0, 1.0);
 
         match self.tab {
-            ZenithTab::Clock => render_clock_tab(gpu, snap, body, a, &hhmm, &sec_str),
-            ZenithTab::Music => render_music_tab(self, gpu, snap, body, a),
-            ZenithTab::Timers => render_timers_tab(self, gpu, snap, body, a),
-            ZenithTab::System => render_system_tab(self, gpu, snap, body, a),
-            ZenithTab::Notifications => render_notifications_tab(self, gpu, snap, body, a),
-            ZenithTab::Shelf => render_shelf_tab(self, gpu, snap, body, a),
-            ZenithTab::Chat => render_chat_tab(self, gpu, snap, body, a),
+            ZenithTab::Clock => render_clock_tab(gpu, snap, body, tab_a, &hhmm, &sec_str),
+            ZenithTab::Music => render_music_tab(self, gpu, snap, body, tab_a),
+            ZenithTab::Timers => render_timers_tab(self, gpu, snap, body, tab_a),
+            ZenithTab::System => render_system_tab(self, gpu, snap, body, tab_a),
+            ZenithTab::Notifications => render_notifications_tab(self, gpu, snap, body, tab_a),
+            ZenithTab::Shelf => render_shelf_tab(self, gpu, snap, body, tab_a),
+            ZenithTab::Chat => render_chat_tab(self, gpu, snap, body, tab_a),
         }
 
         gpu.pop_clip();

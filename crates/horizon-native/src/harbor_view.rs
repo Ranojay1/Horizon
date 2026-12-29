@@ -60,6 +60,7 @@ pub enum HarborAction {
     ToggleSettings,
     ToggleDnd,
     ShowDesktop,
+    OpenPowerSettings,
     DockWindow(isize),
     DockLaunch { path: String },
     LauncherSelect(usize),
@@ -110,6 +111,7 @@ impl SlotAnim {
 }
 
 struct SlotHit {
+    key: String,
     rect: Rect,
     hwnd: Option<isize>,
     pid: Option<u32>,
@@ -120,12 +122,15 @@ struct SlotHit {
 
 pub struct HarborView {
     pub panel: HarborPanel,
+    render_panel: HarborPanel,
     pub query: String,
     pub selected_idx: usize,
     pub search_results: Vec<SearchEntry>,
     pub hover_action: Option<HarborAction>,
     pub panel_progress: Spring,
     pub dock_y_offset: Spring,
+    pub dock_w_anim: Spring,
+    dock_w_initialized: bool,
     pub selection_y: Spring,
     pub hit_map: HitMap<HarborAction>,
     pub dragging_master: bool,
@@ -135,6 +140,7 @@ pub struct HarborView {
     pub last_launcher_rows: Vec<Rect>,
     slot_anims: HashMap<String, SlotAnim>,
     last_slot_hits: Vec<SlotHit>,
+    unpinned_order: Vec<String>,
     pressed_key: Option<String>,
     pub audio_trigger_x: f32,
     pub context_menu: Option<ContextMenuState>,
@@ -167,12 +173,15 @@ impl HarborView {
         let cfg = SpringConfig::from_preset(preset);
         Self {
             panel: HarborPanel::None,
+            render_panel: HarborPanel::None,
             query: String::new(),
             selected_idx: 0,
             search_results: Vec::new(),
             hover_action: None,
-            panel_progress: Spring::new(0.0, SpringConfig::snappy()),
+            panel_progress: Spring::new(0.0, cfg),
             dock_y_offset: Spring::new(0.0, cfg),
+            dock_w_anim: Spring::new(420.0, cfg),
+            dock_w_initialized: false,
             selection_y: Spring::new(0.0, SpringConfig::snappy()),
             hit_map: HitMap::new(),
             dragging_master: false,
@@ -182,6 +191,7 @@ impl HarborView {
             last_launcher_rows: Vec::new(),
             slot_anims: HashMap::new(),
             last_slot_hits: Vec::new(),
+            unpinned_order: Vec::new(),
             pressed_key: None,
             audio_trigger_x: HARBOR_WIN_W * 0.5,
             context_menu: None,
@@ -244,6 +254,7 @@ impl HarborView {
     pub fn is_animating(&self) -> bool {
         !self.panel_progress.is_settled_eps(0.004)
             || !self.dock_y_offset.is_settled_eps(0.1)
+            || !self.dock_w_anim.is_settled_eps(0.25)
             || !self.selection_y.is_settled_eps(0.1)
             || !self.tooltip_alpha.is_settled_eps(0.005)
             || !self.tooltip_x.is_settled_eps(0.1)
@@ -258,6 +269,7 @@ impl HarborView {
         if self.panel == HarborPanel::Launcher {
             if instant {
                 self.panel = HarborPanel::None;
+                self.render_panel = HarborPanel::None;
                 self.panel_progress.snap(0.0);
             } else {
                 self.panel_progress.set_config(SpringConfig::apple_exit());
@@ -266,6 +278,7 @@ impl HarborView {
             false
         } else {
             self.panel = HarborPanel::Launcher;
+            self.render_panel = HarborPanel::Launcher;
             self.query.clear();
             self.selected_idx = 0;
             self.selection_y.snap(0.0);
@@ -273,7 +286,8 @@ impl HarborView {
             if instant {
                 self.panel_progress.snap(1.0);
             } else {
-                self.panel_progress.set_config(SpringConfig::apple_quiet());
+                self.panel_progress
+                    .set_config(SpringConfig::from_preset(&snap.config.spring_preset));
                 self.panel_progress.set_target(1.0);
             }
             true
@@ -300,11 +314,13 @@ impl HarborView {
 
     pub fn open_settings(&mut self, snap: &AppSnapshot) {
         self.panel = HarborPanel::Settings;
+        self.render_panel = HarborPanel::Settings;
         self.context_menu = None;
         self.weather_city_input = snap.config.weather_city.clone();
         self.discord_client_id_input = snap.config.discord_client_id.clone();
         self.active_settings_field = None;
-        self.panel_progress.set_config(SpringConfig::apple_quiet());
+        self.panel_progress
+            .set_config(SpringConfig::from_preset(&snap.config.spring_preset));
         self.panel_progress.set_target(1.0);
     }
 
@@ -451,13 +467,23 @@ impl HarborView {
         if self.panel == HarborPanel::None {
             self.panel_progress.set_config(SpringConfig::apple_exit());
             self.panel_progress.set_target(0.0);
-        } else if self.panel_progress.target < 0.99 {
-            self.panel_progress.set_config(SpringConfig::apple_quiet());
-            self.panel_progress.set_target(1.0);
+            if self.panel_progress.value <= 0.02 {
+                self.render_panel = HarborPanel::None;
+            }
+        } else {
+            self.render_panel = self.panel;
+            if self.panel_progress.target < 0.99 {
+                self.panel_progress
+                    .set_config(SpringConfig::from_preset(&snap.config.spring_preset));
+                self.panel_progress.set_target(1.0);
+            }
         }
         self.dock_y_offset.set_target(if hide_dock { 96.0 } else { 0.0 });
         self.panel_progress.step(dt);
         self.dock_y_offset.step(dt);
+        self.dock_w_anim
+            .set_config(SpringConfig::from_preset(&snap.config.spring_preset));
+        self.dock_w_anim.step(dt);
 
         // Gliding Launcher selection highlight
         self.selection_y
@@ -558,11 +584,10 @@ impl HarborView {
             Some(HarborAction::SessionVolume { pid, .. }) => {
                 self.dragging_pid = Some(*pid);
             }
-            Some(HarborAction::DockWindow(hwnd)) => {
-                self.pressed_key = Some(format!("win:{}", hwnd));
-            }
-            Some(HarborAction::DockLaunch { path }) => {
-                self.pressed_key = Some(format!("pin:{}", path));
+            Some(HarborAction::DockWindow(_)) | Some(HarborAction::DockLaunch { .. }) => {
+                if let Some(sh) = self.last_slot_hits.iter().find(|s| s.rect.contains(p)) {
+                    self.pressed_key = Some(sh.key.clone());
+                }
             }
             Some(HarborAction::ToggleLauncher) => {
                 self.pressed_key = Some("util:launcher".to_string());
@@ -582,17 +607,30 @@ impl HarborView {
         self.hit_map.contains_any(p)
     }
 
-    fn build_dock_slots(&self, snap: &AppSnapshot) -> Vec<DockSlot> {
+    fn build_dock_slots(&mut self, snap: &AppSnapshot) -> Vec<DockSlot> {
         let mut slots = Vec::new();
         let mut open_by_id: HashSet<String> = HashSet::new();
         let mut seen_pin_ids: HashSet<String> = HashSet::new();
 
+        let pick_best_window = |predicate: &dyn Fn(&horizon_core::windows_mgr::WindowItem) -> bool| {
+            snap.windows
+                .iter()
+                .filter(|w| predicate(w))
+                .min_by_key(|w| (u8::from(!w.is_focused), u8::from(w.is_minimized)))
+        };
+
         for p in snap.pinned.iter() {
-            seen_pin_ids.insert(p.id.to_ascii_lowercase());
-            if let Some(w) = snap.windows.iter().find(|w| w.app_id == p.id) {
+            let pid_lower = p.id.to_ascii_lowercase();
+            seen_pin_ids.insert(pid_lower.clone());
+            if let Some(w) = pick_best_window(&|w| {
+                w.app_id == p.id
+                    || (!p.exe_path.is_empty() && w.exe_path.eq_ignore_ascii_case(&p.exe_path))
+                    || (!p.launch_path.is_empty()
+                        && w.launch_path.eq_ignore_ascii_case(&p.launch_path))
+            }) {
                 open_by_id.insert(w.app_id.clone());
                 slots.push(DockSlot {
-                    key: format!("win:{}", w.hwnd),
+                    key: format!("pin:{}", pid_lower),
                     label: w.app_name.clone(),
                     icon_key: w.icon_key.clone(),
                     is_open: true,
@@ -605,7 +643,7 @@ impl HarborView {
                 });
             } else {
                 slots.push(DockSlot {
-                    key: format!("pin:{}", p.launch_path),
+                    key: format!("pin:{}", pid_lower),
                     label: p.name.clone(),
                     icon_key: p.icon_key.clone(),
                     is_open: false,
@@ -627,14 +665,14 @@ impl HarborView {
             if norm.is_empty() || !seen_pin_ids.insert(norm.clone()) {
                 continue;
             }
-            if let Some(w) = snap
-                .windows
-                .iter()
-                .find(|w| w.app_id == norm || w.exe_path.eq_ignore_ascii_case(raw_path))
-            {
+            if let Some(w) = pick_best_window(&|w| {
+                w.app_id == norm
+                    || w.exe_path.eq_ignore_ascii_case(raw_path)
+                    || w.launch_path.eq_ignore_ascii_case(raw_path)
+            }) {
                 open_by_id.insert(w.app_id.clone());
                 slots.push(DockSlot {
-                    key: format!("win:{}", w.hwnd),
+                    key: format!("cpin:{}", norm),
                     label: w.app_name.clone(),
                     icon_key: w.icon_key.clone(),
                     is_open: true,
@@ -670,11 +708,36 @@ impl HarborView {
             }
         }
 
-        let mut seen_extra: HashSet<String> = HashSet::new();
+        // Keep stable insertion order for unpinned open apps so minimizing/focusing never reorders icons
+        let mut unpinned_map: HashMap<String, &horizon_core::windows_mgr::WindowItem> =
+            HashMap::new();
         for w in snap.windows.iter() {
-            if !open_by_id.contains(&w.app_id) && seen_extra.insert(w.app_id.clone()) {
+            if open_by_id.contains(&w.app_id) {
+                continue;
+            }
+            let replace = match unpinned_map.get(&w.app_id) {
+                None => true,
+                Some(prev) => {
+                    (u8::from(!w.is_focused), u8::from(w.is_minimized))
+                        < (u8::from(!prev.is_focused), u8::from(prev.is_minimized))
+                }
+            };
+            if replace {
+                unpinned_map.insert(w.app_id.clone(), w);
+            }
+        }
+
+        self.unpinned_order.retain(|id| unpinned_map.contains_key(id));
+        for w in snap.windows.iter() {
+            if unpinned_map.contains_key(&w.app_id) && !self.unpinned_order.contains(&w.app_id) {
+                self.unpinned_order.push(w.app_id.clone());
+            }
+        }
+
+        for app_id in &self.unpinned_order {
+            if let Some(w) = unpinned_map.get(app_id) {
                 slots.push(DockSlot {
-                    key: format!("win:{}", w.hwnd),
+                    key: format!("app:{}", w.app_id),
                     label: w.app_name.clone(),
                     icon_key: w.icon_key.clone(),
                     is_open: true,
@@ -746,12 +809,19 @@ impl HarborView {
             0.0
         };
 
-        let dock_w = (fixed_w + slots_total_w).min(max_dock_w);
+        let target_dock_w = (fixed_w + slots_total_w).min(max_dock_w);
+        if !self.dock_w_initialized {
+            self.dock_w_anim.snap(target_dock_w);
+            self.dock_w_initialized = true;
+        } else {
+            self.dock_w_anim.set_target(target_dock_w);
+        }
+        let dock_w = self.dock_w_anim.value.clamp(fixed_w.min(max_dock_w), max_dock_w);
         let dock_x = (win_w - dock_w) * 0.5;
         let dock_y = win_h - dock_h - 14.0 + self.dock_y_offset.value;
         let dock_rect = Rect::new(dock_x, dock_y, dock_w, dock_h);
         self.last_dock_rect = dock_rect;
-        self.last_dock_w = dock_w;
+        self.last_dock_w = target_dock_w;
         self.last_dock_h = dock_h;
 
         // Compute Audio trigger X beforehand so Audio popover stays origin-aware
@@ -766,10 +836,10 @@ impl HarborView {
             self.audio_trigger_x = left_rects[1].center_x();
         }
 
-        // Render morphed panel above dock
+        // Render morphed panel above dock (keeps render_panel visible while closing spring settles)
         let prog = self.panel_progress.value.clamp(0.0, 1.0);
-        if prog > 0.02 && self.panel != HarborPanel::None {
-            match self.panel {
+        if prog > 0.02 && self.render_panel != HarborPanel::None {
+            match self.render_panel {
                 HarborPanel::Launcher => render_launcher(self, gpu, snap, dock_rect, prog),
                 HarborPanel::Audio => render_audio(self, gpu, snap, dock_rect, prog, cursor),
                 HarborPanel::PhoneLink => render_phone_link(self, gpu, snap, dock_rect, prog),
@@ -972,6 +1042,7 @@ impl HarborView {
 
             self.hit_map.push(hit_r, slot.action.clone());
             self.last_slot_hits.push(SlotHit {
+                key: slot.key.clone(),
                 rect: hit_r,
                 hwnd: slot.hwnd,
                 pid: slot.pid,
@@ -994,6 +1065,20 @@ impl HarborView {
         let mut chip_left = status_x + 4.0;
         if snap.config.show_dnd_control {
             let dnd_r = Rect::new(chip_left, dock_rect.y + 14.0, 22.0, dock_h - 28.0);
+            let dnd_hov = cursor.map(|c| dnd_r.contains(c)).unwrap_or(false);
+            if dnd_hov {
+                gpu.fill_rounded_rect(dnd_r, 7.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                self.tooltip_target_text = Some((
+                    if snap.config.dnd_enabled {
+                        "No molestar: ON"
+                    } else {
+                        "No molestar"
+                    }
+                    .to_string(),
+                    dnd_r.center_x(),
+                    dock_rect.y - 10.0,
+                ));
+            }
             draw_vector_icon(
                 gpu,
                 if snap.config.dnd_enabled {
@@ -1017,12 +1102,35 @@ impl HarborView {
             (dock_rect.right() - chip_left - 6.0).max(40.0),
             dock_h - 16.0,
         );
-        if cursor.map(|c| chip_r.contains(c)).unwrap_or(false) {
-            gpu.fill_rounded_rect(chip_r, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+        let vol_r = Rect::new(chip_r.x, chip_r.y, chip_r.w, (chip_r.h * 0.5).floor());
+        let bat_r = Rect::new(chip_r.x, vol_r.bottom(), chip_r.w, chip_r.bottom() - vol_r.bottom());
+
+        let vol_hov = cursor.map(|c| vol_r.contains(c)).unwrap_or(false);
+        let bat_hov = cursor.map(|c| bat_r.contains(c)).unwrap_or(false);
+        if vol_hov {
+            gpu.fill_rounded_rect(vol_r, 7.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+            self.tooltip_target_text = Some((
+                format!("Volumen {}%", snap.audio.volume),
+                vol_r.center_x(),
+                dock_rect.y - 10.0,
+            ));
+        } else if bat_hov {
+            gpu.fill_rounded_rect(bat_r, 7.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+            let tip = if snap.power.has_battery {
+                format!(
+                    "Batería {}%{}",
+                    snap.power.percent,
+                    if snap.power.charging { " · Cargando" } else { "" }
+                )
+            } else {
+                "Energía AC".to_string()
+            };
+            self.tooltip_target_text = Some((tip, bat_r.center_x(), dock_rect.y - 10.0));
         }
+
         gpu.draw_text(
             &format!("{}%", snap.audio.volume),
-            Rect::new(chip_r.x, chip_r.y + 3.0, chip_r.w, 16.0),
+            vol_r,
             10.5,
             if snap.audio.muted {
                 Color::DANGER
@@ -1039,12 +1147,12 @@ impl HarborView {
                     percent: snap.power.percent,
                     charging: snap.power.charging,
                 },
-                Rect::new(chip_r.center_x() - 18.0, chip_r.y + 20.0, 14.0, 14.0),
+                Rect::new(bat_r.center_x() - 18.0, bat_r.center_y() - 7.0, 14.0, 14.0),
                 Color::TEXT_MUTED,
             );
             gpu.draw_text(
                 &format!("{}%", snap.power.percent),
-                Rect::new(chip_r.center_x() - 2.0, chip_r.y + 19.0, 28.0, 15.0),
+                Rect::new(bat_r.center_x() - 2.0, bat_r.y, 28.0, bat_r.h),
                 9.5,
                 Color::TEXT_MUTED,
                 FontKind::Mono,
@@ -1053,14 +1161,15 @@ impl HarborView {
         } else {
             gpu.draw_text(
                 "AC",
-                Rect::new(chip_r.x, chip_r.y + 19.0, chip_r.w, 15.0),
+                bat_r,
                 9.5,
                 Color::TEXT_MUTED,
                 FontKind::Mono,
                 TextAlign::Center,
             );
         }
-        self.hit_map.push(chip_r, HarborAction::ToggleAudio);
+        self.hit_map.push(vol_r, HarborAction::ToggleAudio);
+        self.hit_map.push(bat_r, HarborAction::OpenPowerSettings);
 
         // Chained sliding tooltip pill (respects show_hover_labels setting)
         let ta = self.tooltip_alpha.value.clamp(0.0, 1.0);

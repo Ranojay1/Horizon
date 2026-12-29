@@ -334,6 +334,142 @@ pub async fn reset_session() {
     }
 }
 
+pub fn build_stream_input_message(content: &str) -> Value {
+    serde_json::json!({
+        "event": "user",
+        "message": { "content": content }
+    })
+}
+
+async fn spawn_worker(
+    model: &str,
+    tx: mpsc::UnboundedSender<AgyStreamEvent>,
+) -> Result<ActiveWorker, String> {
+    let bin = resolve_agy_executable();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--input-format")
+        .arg("stream-json")
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--disable-slash-commands")
+        .arg("--model")
+        .arg(model)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        cmd.current_dir(home);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("No se pudo iniciar Antigravity CLI ({}): {}", bin, e))?;
+    let stdin = child.stdin.take().ok_or("No stdin from agy")?;
+    let stdout = child.stdout.take().ok_or("No stdout from agy")?;
+    let conv_id = Arc::new(AsyncMutex::new(None));
+    let conv_ref = Arc::clone(&conv_id);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_ref = Arc::clone(&stopped);
+
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout).lines();
+        let mut partial = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if stopped_ref.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            match val.get("event").and_then(|v| v.as_str()).unwrap_or("") {
+                "init" => {
+                    if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
+                        *conv_ref.lock().await = Some(cid.to_string());
+                        let _ = tx.send(AgyStreamEvent::Init {
+                            conversation_id: cid.to_string(),
+                        });
+                    }
+                }
+                "step_update" => {
+                    if let Some(su) = val.get("step_update") {
+                        let st = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                        let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                        if st == "user_input" {
+                            partial.clear();
+                            let _ = tx.send(AgyStreamEvent::Status {
+                                text: "Pensando…".to_string(),
+                            });
+                        } else if st == "tool" && state == "ACTIVE" {
+                            let tool = su
+                                .get("tool_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("herramienta");
+                            let _ = tx.send(AgyStreamEvent::Status {
+                                text: friendly_tool_status(tool),
+                            });
+                        } else if st == "agent_response"
+                            && let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
+                            && !delta.is_empty()
+                        {
+                            partial.push_str(delta);
+                            let _ = tx.send(AgyStreamEvent::Delta {
+                                text: delta.to_string(),
+                            });
+                        }
+                    }
+                }
+                "result" => {
+                    let res = val.get("result");
+                    let status = res
+                        .and_then(|r| r.get("status"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("SUCCESS");
+                    let cid = res
+                        .and_then(|r| r.get("conversation_id"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .or(conv_ref.lock().await.clone());
+                    if status == "ERROR" {
+                        let msg = res
+                            .and_then(|r| r.get("error"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Error en Antigravity")
+                            .to_string();
+                        let _ = tx.send(AgyStreamEvent::Error { message: msg });
+                    } else {
+                        let full = res
+                            .and_then(|r| r.get("response"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| std::mem::take(&mut partial));
+                        let _ = tx.send(AgyStreamEvent::Done {
+                            full_text: full,
+                            conversation_id: cid,
+                        });
+                    }
+                    partial.clear();
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Ok(ActiveWorker {
+        child,
+        stdin,
+        model: model.to_string(),
+        conversation_id: conv_id,
+        system_primed: false,
+        stopped,
+    })
+}
+
 /// Sends a prompt to the persistent `agy` CLI worker and streams events back via `tx`.
 pub async fn send_prompt(
     prompt: String,
@@ -354,158 +490,71 @@ pub async fn send_prompt(
             old.stopped.store(true, Ordering::SeqCst);
             let _ = old.child.kill().await;
         }
-        let bin = resolve_agy_executable();
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--input-format")
-            .arg("stream-json")
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--disable-slash-commands")
-            .arg("--model")
-            .arg(&model)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            cmd.current_dir(home);
-        }
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("No se pudo iniciar Antigravity CLI ({}): {}", bin, e))?;
-        let stdin = child.stdin.take().ok_or("No stdin from agy")?;
-        let stdout = child.stdout.take().ok_or("No stdout from agy")?;
-        let conv_id = Arc::new(AsyncMutex::new(None));
-        let conv_ref = Arc::clone(&conv_id);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stopped_ref = Arc::clone(&stopped);
-
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            let mut partial = String::new();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if stopped_ref.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                match val.get("event").and_then(|v| v.as_str()).unwrap_or("") {
-                    "init" => {
-                        if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
-                            *conv_ref.lock().await = Some(cid.to_string());
-                            let _ = tx.send(AgyStreamEvent::Init {
-                                conversation_id: cid.to_string(),
-                            });
-                        }
-                    }
-                    "step_update" => {
-                        if let Some(su) = val.get("step_update") {
-                            let st = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
-                            let state = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                            if st == "user_input" {
-                                partial.clear();
-                                let _ = tx.send(AgyStreamEvent::Status {
-                                    text: "Pensando…".to_string(),
-                                });
-                            } else if st == "tool" && state == "ACTIVE" {
-                                let tool = su
-                                    .get("tool_name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("herramienta");
-                                let _ = tx.send(AgyStreamEvent::Status {
-                                    text: friendly_tool_status(tool),
-                                });
-                            } else if st == "agent_response"
-                                && let Some(delta) = su.get("text_delta").and_then(|v| v.as_str())
-                                && !delta.is_empty()
-                            {
-                                partial.push_str(delta);
-                                let _ = tx.send(AgyStreamEvent::Delta {
-                                    text: delta.to_string(),
-                                });
-                            }
-                        }
-                    }
-                    "result" => {
-                        let res = val.get("result");
-                        let status = res
-                            .and_then(|r| r.get("status"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("SUCCESS");
-                        let cid = res
-                            .and_then(|r| r.get("conversation_id"))
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string)
-                            .or(conv_ref.lock().await.clone());
-                        if status == "ERROR" {
-                            let msg = res
-                                .and_then(|r| r.get("error"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Error en Antigravity")
-                                .to_string();
-                            let _ = tx.send(AgyStreamEvent::Error { message: msg });
-                        } else {
-                            let full = res
-                                .and_then(|r| r.get("response"))
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string)
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| std::mem::take(&mut partial));
-                            let _ = tx.send(AgyStreamEvent::Done {
-                                full_text: full,
-                                conversation_id: cid,
-                            });
-                        }
-                        partial.clear();
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        *slot = Some(ActiveWorker {
-            child,
-            stdin,
-            model,
-            conversation_id: conv_id,
-            system_primed: false,
-            stopped,
-        });
+        *slot = Some(spawn_worker(&model, tx.clone()).await?);
     }
 
-    let worker = slot.as_mut().ok_or("No agy worker")?;
-    let content = if !worker.system_primed {
-        worker.system_primed = true;
-        format!("{}\n\nUsuario: {}", HORIZON_SYSTEM_PROMPT, prompt)
-    } else {
-        prompt
+    let write_res = {
+        let worker = slot.as_mut().ok_or("No agy worker")?;
+        let content = if !worker.system_primed {
+            worker.system_primed = true;
+            format!("{}\n\nUsuario: {}", HORIZON_SYSTEM_PROMPT, prompt)
+        } else {
+            prompt.clone()
+        };
+        let line = build_stream_input_message(&content);
+        let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        match worker.stdin.write_all(&bytes).await {
+            Ok(()) => worker.stdin.flush().await,
+            Err(e) => Err(e),
+        }
     };
-    let line = serde_json::json!({
-        "type": "user",
-        "message": { "role": "user", "content": content }
-    });
-    let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    worker
-        .stdin
-        .write_all(&bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    worker.stdin.flush().await.map_err(|e| e.to_string())?;
+
+    if write_res.is_err() {
+        if let Some(mut old) = slot.take() {
+            old.stopped.store(true, Ordering::SeqCst);
+            let _ = old.child.kill().await;
+        }
+        let mut fresh = spawn_worker(&model, tx).await?;
+        let content = format!("{}\n\nUsuario: {}", HORIZON_SYSTEM_PROMPT, prompt);
+        fresh.system_primed = true;
+        let line = build_stream_input_message(&content);
+        let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        fresh
+            .stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| format!("No se pudo escribir al worker agy: {}", e))?;
+        fresh
+            .stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Error enviando turno a agy: {}", e))?;
+        *slot = Some(fresh);
+    } else if let Some(worker) = slot.as_ref() {
+        let _ = &worker.conversation_id;
+    }
+
     let _ = now_epoch_ms();
-    let _ = &worker.conversation_id;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_input_message_contains_event_field() {
+        let msg = build_stream_input_message("hola");
+        assert_eq!(msg.get("event").and_then(|v| v.as_str()), Some("user"));
+        assert_eq!(
+            msg.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|v| v.as_str()),
+            Some("hola")
+        );
+    }
 
     #[test]
     fn parses_and_strips_horizon_action_tags() {

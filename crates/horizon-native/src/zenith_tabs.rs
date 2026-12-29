@@ -971,14 +971,52 @@ pub fn render_notifications_tab(
     view.hit_map.push(dnd_r, ZenithAction::ToggleDnd);
 
     let count_txt = format!("{} recientes", snap.notifications.len());
+    let has_notifs = !snap.notifications.is_empty();
+    let count_right = if has_notifs {
+        body.right() - 108.0
+    } else {
+        body.right() - 32.0
+    };
     gpu.draw_text(
         &count_txt,
-        Rect::new(body.right() - 140.0, body.y, 108.0, 26.0),
+        Rect::new(count_right - 96.0, body.y, 96.0, 26.0),
         10.5,
         Color::TEXT_MUTED.with_alpha(a),
         FontKind::Mono,
         TextAlign::Right,
     );
+    if has_notifs {
+        let clr_r = Rect::new(body.right() - 102.0, body.y, 70.0, 26.0);
+        let clr_hov = view.hover == Some(ZenithAction::ClearNotifications);
+        gpu.fill_rounded_rect(
+            clr_r,
+            13.0,
+            Color::rgba(1.0, 1.0, 1.0, if clr_hov { 0.13 * a } else { 0.07 * a }),
+        );
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Trash,
+            Rect::new(clr_r.x + 8.0, clr_r.center_y() - 6.0, 12.0, 12.0),
+            if clr_hov {
+                Color::TEXT_PRIMARY.with_alpha(a)
+            } else {
+                Color::TEXT_MUTED.with_alpha(a)
+            },
+        );
+        gpu.draw_text(
+            "Limpiar",
+            Rect::new(clr_r.x + 22.0, clr_r.y, clr_r.w - 26.0, clr_r.h),
+            10.2,
+            if clr_hov {
+                Color::TEXT_PRIMARY.with_alpha(a)
+            } else {
+                Color::TEXT_SECONDARY.with_alpha(a)
+            },
+            FontKind::BodyMedium,
+            TextAlign::Left,
+        );
+        view.hit_map.push(clr_r, ZenithAction::ClearNotifications);
+    }
     let ref_r = Rect::new(body.right() - 26.0, body.y, 26.0, 26.0);
     gpu.fill_circle(
         ref_r.center_x(),
@@ -1022,7 +1060,9 @@ pub fn render_notifications_tab(
             break;
         }
         let rr = Rect::new(body.x, ry, body.w, row_h);
-        let hovered = view.hover == Some(ZenithAction::ClickNotification(idx));
+        let del_r = Rect::new(rr.right() - 28.0, rr.center_y() - 11.0, 22.0, 22.0);
+        let del_hov = view.hover == Some(ZenithAction::DismissNotification(n.id));
+        let hovered = view.hover == Some(ZenithAction::ClickNotification(idx)) || del_hov;
         gpu.fill_rounded_rect(
             rr,
             10.0,
@@ -1058,7 +1098,7 @@ pub fn render_notifications_tab(
 
         gpu.draw_text(
             &format!("{} · {}", n.title, n.app),
-            Rect::new(av_r.right() + 10.0, rr.y + 4.0, rr.w - 94.0, 18.0),
+            Rect::new(av_r.right() + 10.0, rr.y + 4.0, rr.w - 118.0, 18.0),
             11.5,
             Color::TEXT_PRIMARY.with_alpha(0.95 * a),
             FontKind::BodyMedium,
@@ -1066,7 +1106,7 @@ pub fn render_notifications_tab(
         );
         gpu.draw_text(
             &age_txt,
-            Rect::new(rr.right() - 48.0, rr.y + 4.0, 40.0, 18.0),
+            Rect::new(del_r.x - 44.0, rr.y + 4.0, 40.0, 18.0),
             9.5,
             Color::TEXT_MUTED.with_alpha(a),
             FontKind::Mono,
@@ -1075,14 +1115,33 @@ pub fn render_notifications_tab(
         if !n.body.is_empty() {
             gpu.draw_text(
                 &n.body,
-                Rect::new(av_r.right() + 10.0, rr.y + 22.0, rr.w - 58.0, 16.0),
+                Rect::new(av_r.right() + 10.0, rr.y + 22.0, rr.w - 82.0, 16.0),
                 10.5,
                 Color::TEXT_SECONDARY.with_alpha(0.86 * a),
                 FontKind::Body,
                 TextAlign::Left,
             );
         }
+        if del_hov {
+            gpu.fill_circle(
+                del_r.center_x(),
+                del_r.center_y(),
+                10.5,
+                Color::rgba(1.0, 0.35, 0.35, 0.24 * a),
+            );
+        }
+        draw_vector_icon(
+            gpu,
+            VectorIcon::Close,
+            del_r.inset(5.5),
+            if del_hov {
+                Color::DANGER.with_alpha(a)
+            } else {
+                Color::TEXT_MUTED.with_alpha(0.8 * a)
+            },
+        );
         view.hit_map.push(rr, ZenithAction::ClickNotification(idx));
+        view.hit_map.push(del_r, ZenithAction::DismissNotification(n.id));
         ry += row_h + gap;
     }
 }

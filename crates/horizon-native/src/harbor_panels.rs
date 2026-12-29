@@ -62,11 +62,11 @@ pub fn render_launcher(
     dock_rect: Rect,
     prog: f32,
 ) {
-    let sc = 0.96 + 0.04 * prog;
+    let sc = 0.94 + 0.06 * prog;
     let w = 556.0 * sc;
     let h = 420.0 * sc;
     let x = dock_rect.center_x() - w * 0.5;
-    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
+    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
     let pad = 12.0;
@@ -76,7 +76,7 @@ pub fn render_launcher(
     gpu.draw_glass_panel(
         panel,
         radius,
-        (snap.config.glass_opacity + 0.06).min(0.94),
+        (snap.config.glass_opacity + 0.06).min(0.94) * prog,
         snap.accent.rgb,
         0.0,
     );
@@ -170,7 +170,21 @@ pub fn render_launcher(
                     if let Some(bmp) = icons::get_cached_icon(icon_key) {
                         gpu.draw_bgra_bitmap(icon_key, &bmp, icon_r, prog);
                     } else {
-                        gpu.fill_rounded_rect(icon_r, 6.0, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
+                        let initial = entry
+                            .title
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "A".to_string());
+                        gpu.fill_rounded_rect(icon_r, 6.0, Color::rgba(1.0, 1.0, 1.0, 0.11 * prog));
+                        gpu.draw_text(
+                            &initial,
+                            icon_r,
+                            11.5,
+                            Color::TEXT_PRIMARY.with_alpha(prog),
+                            FontKind::DisplaySemiBold,
+                            TextAlign::Center,
+                        );
                     }
                 }
                 SearchEntryKind::Calc { .. } => {
@@ -272,12 +286,12 @@ pub fn render_audio(
     cursor: Option<horizon_ui::geom::Point>,
 ) {
     let (win_w, _) = gpu.logical_size();
-    let sc = 0.96 + 0.04 * prog;
+    let sc = 0.94 + 0.06 * prog;
     let w = 352.0 * sc;
     let h = 382.0 * sc;
     let desired_x = view.audio_trigger_x - w * 0.5;
     let x = desired_x.clamp(12.0, win_w - w - 12.0);
-    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
+    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
     let pad = 16.0;
@@ -285,7 +299,7 @@ pub fn render_audio(
     gpu.draw_glass_panel(
         panel,
         18.0,
-        (snap.config.glass_opacity + 0.06).min(0.94),
+        (snap.config.glass_opacity + 0.06).min(0.94) * prog,
         snap.accent.rgb,
         0.0,
     );
@@ -413,16 +427,16 @@ pub fn render_phone_link(
     prog: f32,
 ) {
     let (win_w, _) = gpu.logical_size();
-    let sc = 0.96 + 0.04 * prog;
+    let sc = 0.94 + 0.06 * prog;
     let w = 360.0 * sc;
     let h = 340.0 * sc;
     let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, win_w - w - 12.0);
-    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
+    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
     let pad = 16.0;
 
-    gpu.draw_glass_panel(panel, 18.0, (snap.config.glass_opacity + 0.06).min(0.94), snap.accent.rgb, 0.0);
+    gpu.draw_glass_panel(panel, 18.0, (snap.config.glass_opacity + 0.06).min(0.94) * prog, snap.accent.rgb, 0.0);
     view.hit_map.push(panel, HarborAction::PanelBg);
     gpu.push_clip(panel.inset(1.0));
 
@@ -503,16 +517,16 @@ pub fn render_settings(
     prog: f32,
 ) {
     let (win_w, _) = gpu.logical_size();
-    let sc = 0.96 + 0.04 * prog;
+    let sc = 0.94 + 0.06 * prog;
     let w = 480.0 * sc;
     let h = 408.0 * sc;
     let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, win_w - w - 12.0);
-    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
+    let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
     let pad = 16.0;
 
-    gpu.draw_glass_panel(panel, 20.0, (snap.config.glass_opacity + 0.08).min(0.95), snap.accent.rgb, 0.0);
+    gpu.draw_glass_panel(panel, 20.0, (snap.config.glass_opacity + 0.08).min(0.95) * prog, snap.accent.rgb, 0.0);
     view.hit_map.push(panel, HarborAction::PanelBg);
     gpu.push_clip(panel.inset(1.0));
 

@@ -35,7 +35,11 @@ pub enum SearchEntryKind {
     Calc { result: String },
     OpenUrl { url: String },
     Window { hwnd: isize, subtitle: String },
-    App { path: String, icon_key: String },
+    App {
+        path: String,
+        target_exe: Option<String>,
+        icon_key: String,
+    },
     System { action: String },
 }
 
@@ -349,6 +353,7 @@ pub fn build_search_results(
                 score: score + boost + open_penalty,
                 kind: SearchEntryKind::App {
                     path: app.path.clone(),
+                    target_exe: app.target_exe.clone(),
                     icon_key: app.icon_key.clone(),
                 },
             });

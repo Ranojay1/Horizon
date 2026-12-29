@@ -50,8 +50,9 @@ mod win_impl {
         GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
         GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_CAPTION,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+        SwitchToThisWindow, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_THICKFRAME,
     };
     use windows::core::PWSTR;
 
@@ -529,6 +530,72 @@ mod win_impl {
             if a1 {
                 let _ = AttachThreadInput(cur_tid, fg_tid, false);
             }
+            if GetForegroundWindow().0 != hwnd.0 {
+                let unlock = [INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0xE8),
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0x4841_5242,
+                        },
+                    },
+                }];
+                let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(hwnd);
+                SwitchToThisWindow(hwnd, true);
+            }
+        }
+    }
+
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn try_shell_reopen_elevated(hwnd: HWND) {
+        let class = window_class_name(hwnd);
+        if class == "TaskManagerWindow" {
+            let _ = shell_execute("open", "taskmgr.exe", None);
+            return;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if let Some(exe) = exe_path_for_pid(pid) {
+            let _ = shell_execute("open", &exe, None);
+        }
+    }
+
+    fn restore_and_focus_window(hwnd: HWND) {
+        unsafe {
+            let was_iconic = IsIconic(hwnd).as_bool();
+            if was_iconic {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                SwitchToThisWindow(hwnd, true);
+                force_foreground(hwnd);
+                if IsIconic(hwnd).as_bool() {
+                    try_shell_reopen_elevated(hwnd);
+                }
+            } else {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                force_foreground(hwnd);
+                if GetForegroundWindow().0 != hwnd.0
+                    && window_class_name(hwnd) == "TaskManagerWindow"
+                {
+                    let _ = shell_execute("open", "taskmgr.exe", None);
+                }
+            }
         }
     }
 
@@ -536,28 +603,18 @@ mod win_impl {
         let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
         unsafe {
             let fg = GetForegroundWindow();
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                force_foreground(hwnd);
-            } else if fg == hwnd {
+            if fg == hwnd && !IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                force_foreground(hwnd);
+                restore_and_focus_window(hwnd);
             }
         }
     }
 
     pub fn focus_only(hwnd_val: isize) {
         let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
-            force_foreground(hwnd);
-        }
+        restore_and_focus_window(hwnd);
     }
 
     pub fn close_win(hwnd_val: isize) {
