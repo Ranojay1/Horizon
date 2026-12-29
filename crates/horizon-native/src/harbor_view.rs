@@ -765,7 +765,6 @@ impl HarborView {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("App")
                     .to_string();
-                let _ = icons::get_icon_for_path(raw_path);
                 slots.push(DockSlot {
                     key: format!("cpin:{}", norm),
                     label,

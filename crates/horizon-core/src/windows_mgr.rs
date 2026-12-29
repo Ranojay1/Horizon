@@ -49,8 +49,8 @@ mod win_impl {
         ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows,
         GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
         GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed,
+        PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
         SwitchToThisWindow, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_THICKFRAME,
     };
@@ -514,8 +514,10 @@ mod win_impl {
                 0
             };
             let target_tid = GetWindowThreadProcessId(hwnd, None);
-            let a1 = fg_tid != 0 && fg_tid != cur_tid;
-            let a2 = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+            let fg_safe = fg.0.is_null() || !IsHungAppWindow(fg).as_bool();
+            let target_safe = !IsHungAppWindow(hwnd).as_bool();
+            let a1 = fg_safe && fg_tid != 0 && fg_tid != cur_tid;
+            let a2 = target_safe && target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
             if a1 {
                 let _ = AttachThreadInput(cur_tid, fg_tid, true);
             }
@@ -580,7 +582,6 @@ mod win_impl {
             let was_iconic = IsIconic(hwnd).as_bool();
             if was_iconic {
                 let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
                 SwitchToThisWindow(hwnd, true);
                 force_foreground(hwnd);
                 if IsIconic(hwnd).as_bool() {
@@ -588,7 +589,6 @@ mod win_impl {
                 }
             } else {
                 let _ = ShowWindowAsync(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_SHOW);
                 force_foreground(hwnd);
                 if GetForegroundWindow().0 != hwnd.0
                     && window_class_name(hwnd) == "TaskManagerWindow"
@@ -605,7 +605,6 @@ mod win_impl {
             let fg = GetForegroundWindow();
             if fg == hwnd && !IsIconic(hwnd).as_bool() {
                 let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
             } else {
                 restore_and_focus_window(hwnd);
             }
@@ -849,8 +848,8 @@ pub fn minimize_window(hwnd_val: isize) {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
-        let _ = ShowWindow(HWND(hwnd_val as *mut core::ffi::c_void), SW_MINIMIZE);
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindowAsync};
+        let _ = ShowWindowAsync(HWND(hwnd_val as *mut core::ffi::c_void), SW_MINIMIZE);
     }
     #[cfg(not(windows))]
     let _ = hwnd_val;

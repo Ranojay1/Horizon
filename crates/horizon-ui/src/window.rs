@@ -8,7 +8,6 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
@@ -19,13 +18,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
     DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE,
+    WM_CHAR, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -390,24 +389,12 @@ impl OverlayWindow {
     }
 
     pub fn force_focus(&self) {
+        // Never use AttachThreadInput on the main UI thread: coupling input queues with a busy
+        // or hung game/app deadlocks Horizon's message pump (AppHangB1).
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let fg = GetForegroundWindow();
-            let cur_tid = GetCurrentThreadId();
-            let fg_tid = if !fg.0.is_null() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let attached = fg_tid != 0 && fg_tid != cur_tid;
-            if attached {
-                let _ = AttachThreadInput(cur_tid, fg_tid, true);
-            }
             let _ = BringWindowToTop(self.hwnd);
             let _ = SetForegroundWindow(self.hwnd);
-            if attached {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
-            }
             if GetForegroundWindow().0 != self.hwnd.0 {
                 let unlock = [INPUT {
                     r#type: INPUT_KEYBOARD,

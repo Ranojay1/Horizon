@@ -91,8 +91,11 @@ fn run_windows_app() -> Result<(), String> {
         return Ok(());
     }
 
+    watchdog::install_exception_handler();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        watchdog::log_crash("PANIC", &format!("{}\n{}", info, bt));
         taskbar::restore_native_taskbar();
         prev_hook(info);
     }));
@@ -185,6 +188,7 @@ fn run_windows_app() -> Result<(), String> {
     let dock_w_x10 = Arc::new(AtomicU32::new(4200));
     let harbor_scale_bits = Arc::new(AtomicU32::new(scale_h.to_bits()));
     let audio_refresh_notify = Arc::new(tokio::sync::Notify::new());
+    let ui_heartbeat_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
 
     // Minimal Tokio runtime to keep worker thread stacks & heap footprint tiny
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -202,13 +206,26 @@ fn run_windows_app() -> Result<(), String> {
     let h_gen_win = Arc::clone(&harbor_gen);
     let dock_w_win = Arc::clone(&dock_w_x10);
     let scale_h_win = Arc::clone(&harbor_scale_bits);
+    let hb_win = Arc::clone(&ui_heartbeat_ms);
     let z_hwnd_val = zenith_win.hwnd.0 as isize;
     let h_hwnd_val = harbor_win.hwnd.0 as isize;
     rt.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut step: u32 = 0;
+        let mut last_stall_log_ms: u64 = 0;
         loop {
             tick.tick().await;
+            let now_ms = now_epoch_ms();
+            let last_hb = hb_win.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_hb) > 4_000
+                && now_ms.saturating_sub(last_stall_log_ms) > 30_000
+            {
+                last_stall_log_ms = now_ms;
+                watchdog::log_crash(
+                    "UI_STALL",
+                    &format!("main loop unresponsive for {} ms", now_ms.saturating_sub(last_hb)),
+                );
+            }
             let smart_enabled = snap_win
                 .lock()
                 .ok()
@@ -648,9 +665,13 @@ fn run_windows_app() -> Result<(), String> {
     let mut prev_z_expanded = false;
     let mut prev_h_panel_open = false;
     let mut launcher_icons_requested: HashSet<String> = HashSet::new();
+    let mut custom_pin_icons_requested: HashSet<String> = HashSet::new();
     let mut last_installed_apps_len: usize = 0;
+    let mut last_scrub_at = Instant::now() - Duration::from_secs(1);
+    let mut last_vol_drag_at = Instant::now() - Duration::from_secs(1);
 
     while running {
+        ui_heartbeat_ms.store(now_epoch_ms(), Ordering::Relaxed);
         pump_messages();
 
         // Cheap O(1) Arc snapshot clone (zero Vec/String heap cloning)
@@ -856,8 +877,13 @@ fn run_windows_app() -> Result<(), String> {
                     z_had_event = true;
                     match ev {
                         WindowEvent::MouseMove(p) => {
-                            if let Some(target_secs) = zenith_view.handle_move(p, &snap) {
-                                let _ = media_seek(target_secs);
+                            if let Some(target_secs) = zenith_view.handle_move(p, &snap)
+                                && last_scrub_at.elapsed() >= Duration::from_millis(80)
+                            {
+                                last_scrub_at = Instant::now();
+                                rt.spawn_blocking(move || {
+                                    let _ = media_seek(target_secs);
+                                });
                             }
                         }
                         WindowEvent::MouseLeave => zenith_view.handle_leave(),
@@ -866,21 +892,28 @@ fn run_windows_app() -> Result<(), String> {
                             if let Some((act, scrub_frac)) = zenith_view.handle_click(p) {
                                 match act {
                                     ZenithAction::MediaPrev => {
-                                        let _ = media_control("previous");
+                                        rt.spawn_blocking(|| {
+                                            let _ = media_control("previous");
+                                        });
                                     }
                                     ZenithAction::MediaPlayPause => {
-                                        let _ = media_control("play_pause");
+                                        rt.spawn_blocking(|| {
+                                            let _ = media_control("play_pause");
+                                        });
                                     }
                                     ZenithAction::MediaNext => {
-                                        let _ = media_control("next");
+                                        rt.spawn_blocking(|| {
+                                            let _ = media_control("next");
+                                        });
                                     }
                                     ZenithAction::MediaSeek => {
                                         if let Some(frac) = scrub_frac
                                             && snap.media.duration_secs > 0.5
                                         {
-                                            let _ = media_seek(
-                                                frac as f64 * snap.media.duration_secs,
-                                            );
+                                            let target = frac as f64 * snap.media.duration_secs;
+                                            rt.spawn_blocking(move || {
+                                                let _ = media_seek(target);
+                                            });
                                         }
                                     }
                                     ZenithAction::TimerSetMode(mode) => {
@@ -1021,12 +1054,18 @@ fn run_windows_app() -> Result<(), String> {
                                     }
                                     ZenithAction::ShelfOpen(idx) => {
                                         if let Some(it) = snap.shelf_items.get(idx) {
-                                            let _ = open_shelf_item(&it.path);
+                                            let path = it.path.clone();
+                                            rt.spawn_blocking(move || {
+                                                let _ = open_shelf_item(&path);
+                                            });
                                         }
                                     }
                                     ZenithAction::ShelfReveal(idx) => {
                                         if let Some(it) = snap.shelf_items.get(idx) {
-                                            reveal_in_explorer(&it.path);
+                                            let path = it.path.clone();
+                                            rt.spawn_blocking(move || {
+                                                reveal_in_explorer(&path);
+                                            });
                                         }
                                     }
                                     ZenithAction::ShelfCopyPath(idx) => {
@@ -1045,28 +1084,35 @@ fn run_windows_app() -> Result<(), String> {
                                         zenith_gen.fetch_add(1, Ordering::Release);
                                     }
                                     ZenithAction::CallToggleMic => {
-                                        if is_discord_connected()
-                                            && snap.discord_voice.channel_name.is_some()
-                                        {
-                                            let _ = discord_toggle_mute();
-                                        } else {
-                                            let _ = toggle_mic_mute();
-                                        }
+                                        let use_discord = is_discord_connected()
+                                            && snap.discord_voice.channel_name.is_some();
+                                        rt.spawn_blocking(move || {
+                                            if use_discord {
+                                                let _ = discord_toggle_mute();
+                                            } else {
+                                                let _ = toggle_mic_mute();
+                                            }
+                                        });
                                         zenith_gen.fetch_add(1, Ordering::Release);
                                     }
                                     ZenithAction::CallToggleDeafen => {
-                                        if is_discord_connected()
-                                            && snap.discord_voice.channel_name.is_some()
-                                        {
-                                            let _ = discord_toggle_deafen();
-                                        } else {
-                                            let _ = toggle_deafen();
-                                        }
+                                        let use_discord = is_discord_connected()
+                                            && snap.discord_voice.channel_name.is_some();
+                                        rt.spawn_blocking(move || {
+                                            if use_discord {
+                                                let _ = discord_toggle_deafen();
+                                            } else {
+                                                let _ = toggle_deafen();
+                                            }
+                                        });
                                         zenith_gen.fetch_add(1, Ordering::Release);
                                     }
                                     ZenithAction::CallFocus => {
                                         if let Some(ref ic) = snap.incoming_call {
-                                            focus_call_window(&ic.app);
+                                            let app = ic.app.clone();
+                                            rt.spawn_blocking(move || {
+                                                focus_call_window(&app);
+                                            });
                                             suppress_incoming_calls_for_ms(12_000);
                                             if let Ok(mut g) = shared_snap.lock() {
                                                 g.incoming_call = None;
@@ -1152,7 +1198,10 @@ fn run_windows_app() -> Result<(), String> {
                                             .and_then(|m| m.actions.get(ai))
                                             .cloned()
                                         {
-                                            let _ = execute_horizon_action(&act.raw);
+                                            let raw_act = act.raw.clone();
+                                            rt.spawn_blocking(move || {
+                                                let _ = execute_horizon_action(&raw_act);
+                                            });
                                             if let Ok(mut g) = shared_snap.lock()
                                                 && let Some(slot) = g
                                                     .agy
@@ -1259,16 +1308,22 @@ fn run_windows_app() -> Result<(), String> {
                     h_had_event = true;
                     match ev {
                         WindowEvent::MouseMove(p) => {
-                            if let Some((pid_opt, level)) = harbor_view.handle_move(p) {
-                                match pid_opt {
-                                    None => {
-                                        let _ = set_master_volume(level);
+                            if let Some((pid_opt, level)) = harbor_view.handle_move(p)
+                                && last_vol_drag_at.elapsed() >= Duration::from_millis(40)
+                            {
+                                last_vol_drag_at = Instant::now();
+                                let notify = Arc::clone(&audio_refresh_notify);
+                                rt.spawn_blocking(move || {
+                                    match pid_opt {
+                                        None => {
+                                            let _ = set_master_volume(level);
+                                        }
+                                        Some(pid) => {
+                                            let _ = set_session_volume(pid, level);
+                                        }
                                     }
-                                    Some(pid) => {
-                                        let _ = set_session_volume(pid, level);
-                                    }
-                                }
-                                audio_refresh_notify.notify_one();
+                                    notify.notify_one();
+                                });
                             }
                         }
                         WindowEvent::MouseUp(_) => harbor_view.handle_up(),
@@ -1336,7 +1391,9 @@ fn run_windows_app() -> Result<(), String> {
                                         harbor_gen.fetch_add(1, Ordering::Release);
                                     }
                                     HarborAction::OpenPowerSettings => {
-                                        let _ = launch_app("ms-settings:powersleep", false);
+                                        rt.spawn_blocking(|| {
+                                            let _ = launch_app("ms-settings:powersleep", false);
+                                        });
                                     }
                                     HarborAction::RunSystemAction(act) => {
                                         let needs_confirm = matches!(act, "restart" | "shutdown");
@@ -1349,7 +1406,12 @@ fn run_windows_app() -> Result<(), String> {
                                                 })
                                                 .unwrap_or(false);
                                             if confirmed {
-                                                let _ = horizon_core::launcher::run_system_action(act);
+                                                rt.spawn_blocking(move || {
+                                                    let _ =
+                                                        horizon_core::launcher::run_system_action(
+                                                            act,
+                                                        );
+                                                });
                                                 harbor_view.close_panel();
                                                 harbor_win.set_activatable(false);
                                             } else {
@@ -1358,31 +1420,40 @@ fn run_windows_app() -> Result<(), String> {
                                                 harbor_gen.fetch_add(1, Ordering::Release);
                                             }
                                         } else {
-                                            let _ = horizon_core::launcher::run_system_action(act);
+                                            rt.spawn_blocking(move || {
+                                                let _ =
+                                                    horizon_core::launcher::run_system_action(act);
+                                            });
                                             harbor_view.close_panel();
                                             harbor_win.set_activatable(false);
                                         }
                                     }
                                     HarborAction::DockWindow(wh) => {
                                         harbor_view.close_panel();
-                                        if snap.config.minimize_on_click {
-                                            focus_or_toggle_window(wh);
-                                        } else {
-                                            horizon_core::windows_mgr::focus_window(wh);
-                                        }
+                                        let min_on_click = snap.config.minimize_on_click;
+                                        rt.spawn_blocking(move || {
+                                            if min_on_click {
+                                                focus_or_toggle_window(wh);
+                                            } else {
+                                                horizon_core::windows_mgr::focus_window(wh);
+                                            }
+                                        });
                                     }
                                     HarborAction::DockLaunch { path } => {
                                         harbor_view.close_panel();
-                                        let _ = launch_app(&path, false);
                                         if let Ok(mut g) = shared_snap.lock() {
                                             record_launch_frecency(&mut g.config, &path);
                                         }
+                                        rt.spawn_blocking(move || {
+                                            let _ = launch_app(&path, false);
+                                        });
                                     }
                                     HarborAction::LauncherSelect(idx) => {
                                         execute_search_entry(
                                             harbor_view.search_results.get(idx).cloned(),
                                             false,
                                             &shared_snap,
+                                            &rt,
                                         );
                                         harbor_view.close_panel();
                                         harbor_win.set_activatable(false);
@@ -1392,28 +1463,43 @@ fn run_windows_app() -> Result<(), String> {
                                             harbor_view.search_results.get(idx).cloned(),
                                             true,
                                             &shared_snap,
+                                            &rt,
                                         );
                                         harbor_view.close_panel();
                                         harbor_win.set_activatable(false);
                                     }
                                     HarborAction::OpenPhoneUri(uri) => {
-                                        let _ = open_phone_link_uri(&uri);
+                                        rt.spawn_blocking(move || {
+                                            let _ = open_phone_link_uri(&uri);
+                                        });
                                         harbor_view.close_panel();
                                     }
                                     HarborAction::Context(cact) => {
                                         harbor_view.context_menu = None;
                                         match cact {
                                             ContextAction::Focus(wh) => {
-                                                horizon_core::windows_mgr::focus_window(wh);
+                                                rt.spawn_blocking(move || {
+                                                    horizon_core::windows_mgr::focus_window(wh);
+                                                });
                                             }
-                                            ContextAction::Minimize(wh) => minimize_window(wh),
-                                            ContextAction::Close(wh) => close_window(wh),
-                                            ContextAction::ForceKill(pid) => kill_processes(&[pid]),
+                                            ContextAction::Minimize(wh) => {
+                                                rt.spawn_blocking(move || minimize_window(wh));
+                                            }
+                                            ContextAction::Close(wh) => {
+                                                rt.spawn_blocking(move || close_window(wh));
+                                            }
+                                            ContextAction::ForceKill(pid) => {
+                                                rt.spawn_blocking(move || kill_processes(&[pid]));
+                                            }
                                             ContextAction::LaunchAdmin(path) => {
-                                                let _ = launch_app(&path, true);
+                                                rt.spawn_blocking(move || {
+                                                    let _ = launch_app(&path, true);
+                                                });
                                             }
                                             ContextAction::OpenLocation(path) => {
-                                                open_file_location(&path);
+                                                rt.spawn_blocking(move || {
+                                                    open_file_location(&path);
+                                                });
                                             }
                                             ContextAction::TogglePin(path) => {
                                                 let norm = path.to_ascii_lowercase();
@@ -1723,31 +1809,45 @@ fn run_windows_app() -> Result<(), String> {
                                         harbor_gen.fetch_add(1, Ordering::Release);
                                     }
                                     HarborAction::MasterMute => {
-                                        let _ = toggle_master_mute();
-                                        audio_refresh_notify.notify_one();
+                                        let notify = Arc::clone(&audio_refresh_notify);
+                                        rt.spawn_blocking(move || {
+                                            let _ = toggle_master_mute();
+                                            notify.notify_one();
+                                        });
                                     }
                                     HarborAction::SessionMute(pid) => {
-                                        let _ = toggle_session_mute(pid);
-                                        audio_refresh_notify.notify_one();
+                                        let notify = Arc::clone(&audio_refresh_notify);
+                                        rt.spawn_blocking(move || {
+                                            let _ = toggle_session_mute(pid);
+                                            notify.notify_one();
+                                        });
                                     }
                                     HarborAction::SetOutputDevice(id) => {
-                                        let _ = set_default_audio_device(&id);
-                                        audio_refresh_notify.notify_one();
+                                        let notify = Arc::clone(&audio_refresh_notify);
+                                        rt.spawn_blocking(move || {
+                                            let _ = set_default_audio_device(&id);
+                                            notify.notify_one();
+                                        });
                                     }
                                     HarborAction::MasterVolume(rect) => {
                                         let frac =
                                             ((p.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
-                                        let _ = set_master_volume((frac * 100.0).round() as u32);
-                                        audio_refresh_notify.notify_one();
+                                        let lvl = (frac * 100.0).round() as u32;
+                                        let notify = Arc::clone(&audio_refresh_notify);
+                                        rt.spawn_blocking(move || {
+                                            let _ = set_master_volume(lvl);
+                                            notify.notify_one();
+                                        });
                                     }
                                     HarborAction::SessionVolume { pid, rect } => {
                                         let frac =
                                             ((p.x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
-                                        let _ = set_session_volume(
-                                            pid,
-                                            (frac * 100.0).round() as u32,
-                                        );
-                                        audio_refresh_notify.notify_one();
+                                        let lvl = (frac * 100.0).round() as u32;
+                                        let notify = Arc::clone(&audio_refresh_notify);
+                                        rt.spawn_blocking(move || {
+                                            let _ = set_session_volume(pid, lvl);
+                                            notify.notify_one();
+                                        });
                                     }
                                 }
                             } else if harbor_view.panel != HarborPanel::None {
@@ -1831,7 +1931,7 @@ fn run_windows_app() -> Result<(), String> {
                                             .search_results
                                             .get(harbor_view.selected_idx)
                                             .cloned();
-                                        execute_search_entry(entry, admin, &shared_snap);
+                                        execute_search_entry(entry, admin, &shared_snap, &rt);
                                         harbor_view.close_panel();
                                         harbor_win.set_activatable(false);
                                     }
@@ -2120,12 +2220,35 @@ fn run_windows_app() -> Result<(), String> {
             notif_refresh_notify.notify_one();
         }
 
-        let mut presented = false;
+        let mut custom_pin_batch: Vec<String> = Vec::new();
+        for raw_path in &snap.config.custom_pins {
+            let norm = raw_path.trim().to_ascii_lowercase();
+            if !norm.is_empty()
+                && get_cached_icon(&norm).is_none()
+                && custom_pin_icons_requested.insert(norm)
+            {
+                custom_pin_batch.push(raw_path.clone());
+            }
+        }
+        if !custom_pin_batch.is_empty() {
+            let h_gen_cp = Arc::clone(&harbor_gen);
+            rt.spawn_blocking(move || {
+                let mut any = false;
+                for p in custom_pin_batch {
+                    if horizon_core::icons::get_icon_for_path(&p).is_some() {
+                        any = true;
+                    }
+                }
+                if any {
+                    h_gen_cp.fetch_add(1, Ordering::Release);
+                }
+            });
+        }
+
         if zenith_dirty && snap.config.show_zenith {
             zenith_gpu.begin_draw();
             zenith_view.render(&mut zenith_gpu, &snap);
             let _ = zenith_gpu.end_draw();
-            presented = true;
             last_z_gen = cur_z_gen;
             last_second_shown = cur_sec;
             last_minute_shown = cur_min;
@@ -2135,7 +2258,6 @@ fn run_windows_app() -> Result<(), String> {
             harbor_gpu.begin_draw();
             harbor_view.render(&mut harbor_gpu, &snap, h_cursor);
             let _ = harbor_gpu.end_draw();
-            presented = true;
             last_h_gen = cur_h_gen;
         }
 
@@ -2178,21 +2300,16 @@ fn run_windows_app() -> Result<(), String> {
             .map(|p| p.x >= 0.0 && p.x <= HARBOR_WIN_W && p.y >= 0.0 && p.y <= HARBOR_WIN_H)
             .unwrap_or(false);
         let any_anim = z_anim || h_anim;
-        if any_anim && presented {
-            // Present(1, ...) already paces cleanly to the monitor VSync refresh rate
-            std::thread::yield_now();
+        let sleep_ms = if any_anim {
+            8
+        } else if cursor_near_z || cursor_near_h {
+            12
+        } else if z_now_hidden && h_now_hidden {
+            50
         } else {
-            let sleep_ms = if any_anim {
-                4
-            } else if cursor_near_z || cursor_near_h {
-                12
-            } else if z_now_hidden && h_now_hidden {
-                50
-            } else {
-                33
-            };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
-        }
+            33
+        };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     taskbar::restore_native_taskbar();
@@ -2223,6 +2340,7 @@ fn execute_search_entry(
     entry: Option<horizon_core::launcher::SearchEntry>,
     as_admin: bool,
     shared: &std::sync::Arc<std::sync::Mutex<state::AppSnapshot>>,
+    rt: &tokio::runtime::Runtime,
 ) {
     use horizon_core::launcher::{SearchEntryKind, run_system_action, write_clipboard_text};
     use horizon_core::storage::record_launch_frecency;
@@ -2236,19 +2354,27 @@ fn execute_search_entry(
             let _ = write_clipboard_text(&result);
         }
         SearchEntryKind::OpenUrl { url } => {
-            let _ = launch_app(&url, false);
+            rt.spawn_blocking(move || {
+                let _ = launch_app(&url, false);
+            });
         }
         SearchEntryKind::Window { hwnd, .. } => {
-            focus_window(hwnd);
+            rt.spawn_blocking(move || {
+                focus_window(hwnd);
+            });
         }
         SearchEntryKind::App { path, .. } => {
-            let _ = launch_app(&path, as_admin);
             if let Ok(mut g) = shared.lock() {
                 record_launch_frecency(&mut g.config, &path);
             }
+            rt.spawn_blocking(move || {
+                let _ = launch_app(&path, as_admin);
+            });
         }
         SearchEntryKind::System { action } => {
-            let _ = run_system_action(&action);
+            rt.spawn_blocking(move || {
+                let _ = run_system_action(&action);
+            });
         }
     }
 }
@@ -2257,6 +2383,7 @@ fn main() {
     #[cfg(windows)]
     {
         if let Err(err) = run_windows_app() {
+            horizon_core::watchdog::log_crash("FATAL_ERR", &err);
             horizon_core::taskbar::restore_native_taskbar();
             eprintln!("Horizon Native error: {}", err);
         }

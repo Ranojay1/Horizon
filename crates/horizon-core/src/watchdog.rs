@@ -158,6 +158,93 @@ pub fn trim_process_working_set() {
 #[cfg(not(windows))]
 pub fn trim_process_working_set() {}
 
+const MAX_CRASH_LOG_BYTES: u64 = 256 * 1024;
+
+fn crash_log_path() -> Option<PathBuf> {
+    let dir = crate::storage::horizon_data_dir()?;
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("crash.log"))
+}
+
+fn format_crash_entry(ts_secs: u64, kind: &str, detail: &str) -> String {
+    format!("[{} | {}] {}\n", ts_secs, kind, detail.trim_end())
+}
+
+pub fn log_crash(kind: &str, detail: &str) {
+    use std::io::Write;
+    let Some(path) = crash_log_path() else {
+        return;
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = format_crash_entry(ts, kind, detail);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_CRASH_LOG_BYTES
+    {
+        let _ = std::fs::write(&path, &entry);
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(entry.as_bytes());
+    }
+}
+
+#[cfg(windows)]
+pub fn install_exception_handler() {
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const core::ffi::c_void,
+        number_parameters: u32,
+        exception_information: [usize; 15],
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *const ExceptionRecord,
+        context_record: *const core::ffi::c_void,
+    }
+    type ExceptionFilter =
+        Option<unsafe extern "system" fn(*const ExceptionPointers) -> i32>;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(filter: ExceptionFilter) -> ExceptionFilter;
+    }
+
+    unsafe extern "system" fn handler(info: *const ExceptionPointers) -> i32 {
+        unsafe {
+            if !info.is_null() && !(*info).exception_record.is_null() {
+                let rec = &*(*info).exception_record;
+                log_crash(
+                    "SEH_EXCEPTION",
+                    &format!(
+                        "code=0x{:08X} addr={:p} flags=0x{:X}",
+                        rec.exception_code, rec.exception_address, rec.exception_flags
+                    ),
+                );
+            } else {
+                log_crash("SEH_EXCEPTION", "unknown exception pointers");
+            }
+            crate::taskbar::restore_native_taskbar();
+            0 // EXCEPTION_CONTINUE_SEARCH
+        }
+    }
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(handler));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn install_exception_handler() {}
+
 pub fn run_if_watchdog_mode() -> bool {
     let mut args = std::env::args().skip(1);
     let mut target_pid: Option<u32> = None;
@@ -215,4 +302,15 @@ pub fn run_if_watchdog_mode() -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_crash_log_entry_cleanly() {
+        let line = format_crash_entry(1234, "UI_STALL", "blocked 4500ms\n");
+        assert_eq!(line, "[1234 | UI_STALL] blocked 4500ms\n");
+    }
 }

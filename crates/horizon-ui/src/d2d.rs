@@ -466,7 +466,7 @@ impl GpuSurface {
             let end_res = g.dc.EndDraw(None, None);
             g.dc.SetTarget(None);
             end_res.map_err(|e| format!("EndDraw failed: {}", e))?;
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             let _ = g.dcomp_device.Commit();
         }
         Ok(())
