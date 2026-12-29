@@ -1284,7 +1284,12 @@ impl HarborView {
             let mw = 196.0;
             let row_h = 26.0;
             let mh = 28.0 + items.len() as f32 * row_h + 8.0;
-            let menu_r = Rect::new(cm.x.clamp(12.0, win_w - mw - 12.0), cm.y.clamp(12.0, win_h - mh - 12.0), mw, mh);
+            let menu_r = Rect::new(
+                cm.x.clamp(12.0, (win_w - mw - 12.0).max(12.0)),
+                cm.y.clamp(12.0, (win_h - mh - 12.0).max(12.0)),
+                mw,
+                mh,
+            );
             gpu.draw_glass_panel(menu_r, 12.0, 0.94, accent, 0.0);
             self.hit_map.push(menu_r, HarborAction::PanelBg);
             gpu.draw_text(&cm.label, Rect::new(menu_r.x + 12.0, menu_r.y + 6.0, mw - 24.0, 18.0), 10.5, Color::TEXT_MUTED, FontKind::BodyMedium, TextAlign::Left);

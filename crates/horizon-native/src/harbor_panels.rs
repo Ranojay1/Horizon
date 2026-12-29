@@ -162,10 +162,11 @@ pub fn render_launcher(
         );
         gpu.pop_clip();
 
-        if view.agy_quick_max_scroll > 1.0 {
+        if view.agy_quick_max_scroll > 1.0 && reply_area.h > 12.0 && text_h > 1.0 {
             let track_r = Rect::new(panel.right() - 8.0, reply_area.y + 2.0, 3.0, reply_area.h - 4.0);
             gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-            let thumb_h = (track_r.h * (reply_area.h / text_h)).clamp(20.0, track_r.h);
+            let min_thumb = 20.0_f32.min(track_r.h);
+            let thumb_h = (track_r.h * (reply_area.h / text_h)).clamp(min_thumb, track_r.h);
             let frac = (view.agy_quick_scroll / view.agy_quick_max_scroll).clamp(0.0, 1.0);
             let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
             gpu.fill_rounded_rect(
@@ -309,17 +310,20 @@ pub fn render_launcher(
             let total = view.search_results.len() as f32;
             let visible = LAUNCHER_VISIBLE_ROWS as f32;
             let track_h = (list_bottom - list_top).max(40.0);
-            let track_r = Rect::new(panel.right() - 8.0, list_top + 2.0, 3.0, track_h - 4.0);
-            gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-            let thumb_h = (track_r.h * (visible / total)).clamp(20.0, track_r.h);
-            let max_scroll = (total - visible).max(1.0);
-            let frac = (view.launcher_scroll as f32 / max_scroll).clamp(0.0, 1.0);
-            let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
-            gpu.fill_rounded_rect(
-                Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
-                1.5,
-                Color::rgba(1.0, 1.0, 1.0, 0.34 * prog),
-            );
+            if track_h > 12.0 && total > 0.0 {
+                let track_r = Rect::new(panel.right() - 8.0, list_top + 2.0, 3.0, track_h - 4.0);
+                gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
+                let min_thumb = 20.0_f32.min(track_r.h);
+                let thumb_h = (track_r.h * (visible / total)).clamp(min_thumb, track_r.h);
+                let max_scroll = (total - visible).max(1.0);
+                let frac = (view.launcher_scroll as f32 / max_scroll).clamp(0.0, 1.0);
+                let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
+                gpu.fill_rounded_rect(
+                    Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
+                    1.5,
+                    Color::rgba(1.0, 1.0, 1.0, 0.34 * prog),
+                );
+            }
         }
     }
 
@@ -490,7 +494,7 @@ pub fn render_audio(
     let w = 352.0 * sc;
     let h = 382.0 * sc;
     let desired_x = view.audio_trigger_x - w * 0.5;
-    let x = desired_x.clamp(12.0, win_w - w - 12.0);
+    let x = desired_x.clamp(12.0, (win_w - w - 12.0).max(12.0));
     let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
@@ -630,7 +634,7 @@ pub fn render_phone_link(
     let sc = 0.94 + 0.06 * prog;
     let w = 360.0 * sc;
     let h = 340.0 * sc;
-    let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, win_w - w - 12.0);
+    let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, (win_w - w - 12.0).max(12.0));
     let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
@@ -720,7 +724,7 @@ pub fn render_settings(
     let sc = 0.94 + 0.06 * prog;
     let w = 496.0 * sc;
     let h = 420.0 * sc;
-    let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, win_w - w - 12.0);
+    let x = (dock_rect.center_x() - w * 0.5).clamp(12.0, (win_w - w - 12.0).max(12.0));
     let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
     view.last_panel_rect = Some(panel);
@@ -987,10 +991,11 @@ pub fn render_settings(
     view.settings_max_scroll = (total_h - content_h).max(0.0);
     view.settings_scroll = view.settings_scroll.clamp(0.0, view.settings_max_scroll);
 
-    if view.settings_max_scroll > 1.0 {
+    if view.settings_max_scroll > 1.0 && content_h > 12.0 && total_h > 1.0 {
         let track_r = Rect::new(panel.right() - 10.0, content_top + 2.0, 3.0, content_h - 4.0);
         gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
-        let thumb_h = (track_r.h * (content_h / total_h)).clamp(22.0, track_r.h);
+        let min_thumb = 22.0_f32.min(track_r.h);
+        let thumb_h = (track_r.h * (content_h / total_h)).clamp(min_thumb, track_r.h);
         let frac = (view.settings_scroll / view.settings_max_scroll).clamp(0.0, 1.0);
         let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
         gpu.fill_rounded_rect(

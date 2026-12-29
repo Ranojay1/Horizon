@@ -1538,10 +1538,11 @@ pub fn render_chat_tab(
         }
         gpu.pop_clip();
 
-        if view.chat_max_scroll > 1.0 {
+        if view.chat_max_scroll > 1.0 && area.h > 12.0 && total_h > 1.0 {
             let track_r = Rect::new(area.right() - 4.0, area.y + 2.0, 3.0, area.h - 4.0);
             gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
-            let thumb_h = (track_r.h * (area.h / total_h)).clamp(20.0, track_r.h);
+            let min_thumb = 20.0_f32.min(track_r.h);
+            let thumb_h = (track_r.h * (area.h / total_h)).clamp(min_thumb, track_r.h);
             let frac = (view.chat_scroll / view.chat_max_scroll).clamp(0.0, 1.0);
             let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
             gpu.fill_rounded_rect(

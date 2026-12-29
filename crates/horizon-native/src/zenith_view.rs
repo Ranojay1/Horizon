@@ -510,7 +510,7 @@ impl ZenithView {
         self.hit_map.clear();
         self.last_scrubber_rect = None;
         let (win_w, _) = gpu.logical_size();
-        let base_w = self.width.value.clamp(120.0, win_w - 16.0);
+        let base_w = self.width.value.clamp(120.0, (win_w - 16.0).max(120.0));
         let base_h = self.height.value.clamp(28.0, ZENITH_WIN_H - 12.0);
         let pill_press = if !self.expanded && self.pressed == Some(ZenithAction::ToggleExpand) {
             self.press_scale.value
