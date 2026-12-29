@@ -37,13 +37,15 @@ mod win_impl {
     use std::sync::mpsc::Sender;
     use std::time::Instant;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SendInput,
-        UnregisterHotKey, VIRTUAL_KEY, VK_F23, VK_LWIN, VK_RWIN, VK_SPACE,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+        RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_F23, VK_LCONTROL, VK_LWIN,
+        VK_RWIN, VK_SPACE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
@@ -112,13 +114,65 @@ mod win_impl {
         }
     }
 
+    pub fn disarm_start_menu_with_lctrl() {
+        const SCAN_LCONTROL: u16 = 0x1D;
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LCONTROL,
+                        wScan: SCAN_LCONTROL,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: MAGIC_INJECTED,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_LCONTROL,
+                        wScan: SCAN_LCONTROL,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: MAGIC_INJECTED,
+                    },
+                },
+            },
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn install_ll_hook() -> Option<HHOOK> {
+        unsafe {
+            let hmod = GetModuleHandleW(None)
+                .map(HINSTANCE::from)
+                .unwrap_or_default();
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0)
+                .ok()
+                .or_else(|| {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(ll_keyboard_proc),
+                        HINSTANCE::default(),
+                        0,
+                    )
+                    .ok()
+                })
+        }
+    }
+
     unsafe extern "system" fn ll_keyboard_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
         unsafe {
-            if code >= 0 && lparam.0 != 0 && ACTIVE_PRESET.load(Ordering::Relaxed) != PRESET_NONE {
+            if code >= 0 && lparam.0 != 0 {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let is_injected =
                     (kb.flags.0 & LLKHF_INJECTED.0) != 0 || kb.dwExtraInfo == MAGIC_INJECTED;
@@ -217,19 +271,17 @@ mod win_impl {
 
             apply_preset(ACTIVE_PRESET.load(Ordering::Relaxed));
             let _ = RegisterHotKey(HWND::default(), HOTKEY_ID_F23, MOD_NOREPEAT, VK_F23.0 as u32);
-            let hook = SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(ll_keyboard_proc),
-                HINSTANCE::default(),
-                0,
-            )
-            .ok();
+            let mut hook = install_ll_hook();
 
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 if msg.message == WM_RELOAD_HOTKEY {
                     WIN_HELD.store(false, Ordering::SeqCst);
                     WIN_FORWARDED.store(false, Ordering::SeqCst);
                     apply_preset(ACTIVE_PRESET.load(Ordering::Relaxed));
+                    if let Some(old) = hook.take() {
+                        let _ = UnhookWindowsHookEx(old);
+                    }
+                    hook = install_ll_hook();
                 } else if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
                     if id == HOTKEY_ID_PRESET || id == HOTKEY_ID_F23 {
@@ -259,4 +311,14 @@ pub fn set_launcher_hotkey(preset: &str) {
     ACTIVE_PRESET.store(parse_preset(preset), Ordering::Relaxed);
     #[cfg(windows)]
     win_impl::notify_reload();
+}
+
+pub fn reload_hotkey_hook() {
+    #[cfg(windows)]
+    win_impl::notify_reload();
+}
+
+pub fn disarm_start_menu_with_lctrl() {
+    #[cfg(windows)]
+    win_impl::disarm_start_menu_with_lctrl();
 }

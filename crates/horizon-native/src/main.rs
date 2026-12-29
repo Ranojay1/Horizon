@@ -37,7 +37,9 @@ fn run_windows_app() -> Result<(), String> {
         connect_discord_rpc, disconnect_discord_rpc, discord_toggle_deafen, discord_toggle_mute,
         get_discord_voice_state, is_discord_connected, reconnect_discord_rpc,
     };
-    use horizon_core::hotkey::{HotkeyEvent, set_launcher_hotkey, start_hotkey_listener};
+    use horizon_core::hotkey::{
+        HotkeyEvent, reload_hotkey_hook, set_launcher_hotkey, start_hotkey_listener,
+    };
     use horizon_core::icons::{get_cached_icon, get_launcher_icon_with_key};
     use horizon_core::launcher::{
         SearchEntryKind, get_installed_apps, get_pinned_apps, read_clipboard_text,
@@ -67,7 +69,6 @@ fn run_windows_app() -> Result<(), String> {
     use horizon_core::windows_mgr::{
         HideMode, close_window, detect_hide_mode, focus_or_toggle_window, get_open_windows,
         is_dock_overlapped, kill_processes, launch_app, minimize_window, open_file_location,
-        toggle_show_desktop,
     };
     use horizon_ui::d2d::{GpuContext, GpuSurface};
     use horizon_ui::tray::{
@@ -664,11 +665,13 @@ fn run_windows_app() -> Result<(), String> {
 
         while let Ok(HotkeyEvent::ToggleLauncher) = hk_rx.try_recv() {
             let opened = harbor_view.toggle_launcher(&snap, true);
-            harbor_win.set_activatable(opened);
             if opened {
+                harbor_win.reinforce_topmost();
                 harbor_win.set_click_through(false);
                 suppress_outside_close = true;
             }
+            harbor_win.set_activatable(opened);
+            harbor_gen.fetch_add(1, Ordering::Release);
             h_had_event = true;
         }
 
@@ -824,6 +827,7 @@ fn run_windows_app() -> Result<(), String> {
                     _ => {}
                 },
                 WindowEvent::DisplayChanged | WindowEvent::DpiChanged(_) => {
+                    reload_hotkey_hook();
                     zenith_win.refresh_dpi();
                     harbor_win.refresh_dpi();
                     let (nmx, nmy, nmw, nmh) = primary_monitor_rect();
@@ -1162,14 +1166,6 @@ fn run_windows_app() -> Result<(), String> {
                                             zenith_gen.fetch_add(1, Ordering::Release);
                                         }
                                     }
-                                    ZenithAction::OpenSettings => {
-                                        harbor_view.open_settings(&snap);
-                                        harbor_win.set_activatable(true);
-                                        harbor_win.reinforce_topmost();
-                                        suppress_outside_close = true;
-                                        h_had_event = true;
-                                        harbor_gen.fetch_add(1, Ordering::Release);
-                                    }
                                     ZenithAction::PanelBg
                                     | ZenithAction::ToggleExpand
                                     | ZenithAction::SelectTab(_) => {}
@@ -1339,9 +1335,33 @@ fn run_windows_app() -> Result<(), String> {
                                         zenith_gen.fetch_add(1, Ordering::Release);
                                         harbor_gen.fetch_add(1, Ordering::Release);
                                     }
-                                    HarborAction::ShowDesktop => toggle_show_desktop(),
                                     HarborAction::OpenPowerSettings => {
                                         let _ = launch_app("ms-settings:powersleep", false);
+                                    }
+                                    HarborAction::RunSystemAction(act) => {
+                                        let needs_confirm = matches!(act, "restart" | "shutdown");
+                                        if needs_confirm {
+                                            let confirmed = harbor_view
+                                                .pending_power_confirm
+                                                .map(|(p, at)| {
+                                                    p == act
+                                                        && at.elapsed() < Duration::from_secs(4)
+                                                })
+                                                .unwrap_or(false);
+                                            if confirmed {
+                                                let _ = horizon_core::launcher::run_system_action(act);
+                                                harbor_view.close_panel();
+                                                harbor_win.set_activatable(false);
+                                            } else {
+                                                harbor_view.pending_power_confirm =
+                                                    Some((act, Instant::now()));
+                                                harbor_gen.fetch_add(1, Ordering::Release);
+                                            }
+                                        } else {
+                                            let _ = horizon_core::launcher::run_system_action(act);
+                                            harbor_view.close_panel();
+                                            harbor_win.set_activatable(false);
+                                        }
                                     }
                                     HarborAction::DockWindow(wh) => {
                                         harbor_view.close_panel();

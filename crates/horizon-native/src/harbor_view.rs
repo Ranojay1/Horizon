@@ -17,7 +17,7 @@ pub const HARBOR_WIN_H: f32 = 520.0;
 
 pub const LAUNCHER_ROW_H: f32 = 38.0;
 pub const LAUNCHER_ROW_GAP: f32 = 2.0;
-pub const LAUNCHER_VISIBLE_ROWS: usize = 8;
+pub const LAUNCHER_VISIBLE_ROWS: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarborPanel {
@@ -60,8 +60,8 @@ pub enum HarborAction {
     TogglePhoneLink,
     ToggleSettings,
     ToggleDnd,
-    ShowDesktop,
     OpenPowerSettings,
+    RunSystemAction(&'static str),
     DockWindow(isize),
     DockLaunch { path: String },
     LauncherSelect(usize),
@@ -128,6 +128,7 @@ pub struct HarborView {
     pub selected_idx: usize,
     pub launcher_scroll: usize,
     pub search_results: Vec<SearchEntry>,
+    pub pending_power_confirm: Option<(&'static str, Instant)>,
     pub hover_action: Option<HarborAction>,
     pub panel_progress: Spring,
     pub dock_y_offset: Spring,
@@ -180,6 +181,7 @@ impl HarborView {
             selected_idx: 0,
             launcher_scroll: 0,
             search_results: Vec::new(),
+            pending_power_confirm: None,
             hover_action: None,
             panel_progress: Spring::new(0.0, cfg),
             dock_y_offset: Spring::new(0.0, cfg),
@@ -361,6 +363,7 @@ impl HarborView {
         self.panel = HarborPanel::None;
         self.context_menu = None;
         self.active_settings_field = None;
+        self.pending_power_confirm = None;
         self.dragging_master = false;
         self.dragging_pid = None;
     }
@@ -521,6 +524,12 @@ impl HarborView {
             .set_config(SpringConfig::from_preset(&snap.config.spring_preset));
         self.dock_w_anim.step(dt);
 
+        // Clear expired 2-click power confirmation automatically
+        if let Some((_, at)) = self.pending_power_confirm
+            && at.elapsed() >= Duration::from_secs(4)
+        {
+            self.pending_power_confirm = None;
+        }
         // Gliding Launcher selection highlight (relative to current scroll offset)
         let vis_sel = self.selected_idx.saturating_sub(self.launcher_scroll);
         self.selection_y
@@ -631,9 +640,6 @@ impl HarborView {
             }
             Some(HarborAction::ToggleAudio) => {
                 self.pressed_key = Some("util:audio".to_string());
-            }
-            Some(HarborAction::ShowDesktop) => {
-                self.pressed_key = Some("util:desktop".to_string());
             }
             _ => {}
         }
@@ -822,7 +828,7 @@ impl HarborView {
             _ => (42.0, 56.0),
         };
         let show_phone = snap.config.show_phone_link && snap.phone_state.available;
-        let util_count = if show_phone { 5 } else { 4 };
+        let util_count = if show_phone { 4 } else { 3 };
         let gap = 6.0;
         let pad_x = 8.0;
         let dock_r = 19.0;
@@ -877,7 +883,7 @@ impl HarborView {
         let prog = self.panel_progress.value.clamp(0.0, 1.0);
         if prog > 0.02 && self.render_panel != HarborPanel::None {
             match self.render_panel {
-                HarborPanel::Launcher => render_launcher(self, gpu, snap, dock_rect, prog),
+                HarborPanel::Launcher => render_launcher(self, gpu, snap, dock_rect, prog, cursor),
                 HarborPanel::Audio => render_audio(self, gpu, snap, dock_rect, prog, cursor),
                 HarborPanel::PhoneLink => render_phone_link(self, gpu, snap, dock_rect, prog),
                 HarborPanel::Settings => render_settings(self, gpu, snap, dock_rect, prog),
@@ -907,13 +913,6 @@ impl HarborView {
                 "Audio",
                 HarborAction::ToggleAudio,
                 self.panel == HarborPanel::Audio,
-            ),
-            (
-                "util:desktop",
-                VectorIcon::Desktop,
-                "Escritorio",
-                HarborAction::ShowDesktop,
-                false,
             ),
         ];
         if show_phone {
@@ -960,48 +959,25 @@ impl HarborView {
             if bg.a > 0.0 {
                 gpu.fill_rounded_rect(draw_r, item_r, bg);
             }
-            if *key == "util:audio" {
-                let icon_col = if snap.audio.muted {
-                    Color::DANGER
-                } else if *active || hovered {
-                    Color::TEXT_PRIMARY
-                } else {
-                    Color::TEXT_SECONDARY
-                };
-                draw_vector_icon(
-                    gpu,
-                    *icon,
-                    Rect::new(draw_r.center_x() - 9.0, draw_r.y + 6.0, 18.0, 18.0),
-                    icon_col,
-                );
-                let vol_lbl = if snap.audio.muted {
-                    "MUTE".to_string()
-                } else {
-                    format!("{}%", snap.audio.volume)
-                };
-                gpu.draw_text(
-                    &vol_lbl,
-                    Rect::new(draw_r.x, draw_r.bottom() - 15.0, draw_r.w, 13.0),
-                    9.0,
-                    icon_col,
-                    FontKind::Mono,
-                    TextAlign::Center,
-                );
+            let icon_col = if *key == "util:audio" && snap.audio.muted {
+                Color::DANGER
+            } else if *active || hovered {
+                Color::TEXT_PRIMARY
             } else {
-                draw_vector_icon(
-                    gpu,
-                    *icon,
-                    draw_r.inset(11.0),
-                    if *active || hovered {
-                        Color::TEXT_PRIMARY
-                    } else {
-                        Color::TEXT_SECONDARY
-                    },
-                );
-            }
+                Color::TEXT_SECONDARY
+            };
+            draw_vector_icon(gpu, *icon, draw_r.inset(11.0), icon_col);
             if hovered {
-                self.tooltip_target_text =
-                    Some(((*label).to_string(), rect.center_x(), dock_rect.y - 10.0));
+                let tip = if *key == "util:audio" {
+                    if snap.audio.muted {
+                        "Audio (Silenciado)".to_string()
+                    } else {
+                        format!("Volumen {}%", snap.audio.volume)
+                    }
+                } else {
+                    (*label).to_string()
+                };
+                self.tooltip_target_text = Some((tip, rect.center_x(), dock_rect.y - 10.0));
             }
             self.hit_map.push(*rect, action.clone());
         }

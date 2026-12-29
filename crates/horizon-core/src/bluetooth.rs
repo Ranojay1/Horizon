@@ -103,6 +103,13 @@ fn is_valid_peripheral_container(cid: &[u8; 16]) -> bool {
     *cid != ZERO_GUID && *cid != PC_BASE_CONTAINER
 }
 
+#[cfg(any(windows, test))]
+fn is_wireless_xinput_battery_type(batt_type: u8) -> bool {
+    // BATTERY_TYPE_ALKALINE = 2, BATTERY_TYPE_NIMH = 3
+    // Strictly rejects DISCONNECTED (0), WIRED / USB dongle (1), UNKNOWN (255).
+    batt_type == 2 || batt_type == 3
+}
+
 #[cfg(windows)]
 fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
     use std::collections::HashSet;
@@ -116,8 +123,8 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
     };
     use windows::Win32::UI::Input::XboxController::{
         BATTERY_DEVTYPE_GAMEPAD, BATTERY_LEVEL_EMPTY, BATTERY_LEVEL_FULL, BATTERY_LEVEL_LOW,
-        BATTERY_LEVEL_MEDIUM, BATTERY_TYPE_DISCONNECTED, BATTERY_TYPE_UNKNOWN,
-        XINPUT_BATTERY_INFORMATION, XINPUT_STATE, XInputGetBatteryInformation, XInputGetState,
+        BATTERY_LEVEL_MEDIUM, XINPUT_BATTERY_INFORMATION, XINPUT_STATE,
+        XInputGetBatteryInformation, XInputGetState,
     };
     use windows::core::GUID;
 
@@ -176,6 +183,7 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
     };
 
     let mut connected_containers: HashSet<[u8; 16]> = HashSet::new();
+    let mut disconnected_containers: HashSet<[u8; 16]> = HashSet::new();
     let mut battery_candidates: Vec<([u8; 16], String, u8)> = Vec::new();
     let mut bt_gamepad_name: Option<String> = None;
 
@@ -231,7 +239,7 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
 
                 let mut conn_buf = [0u8; 4];
                 let mut conn_type = DEVPROPTYPE(0);
-                let is_connected = SetupDiGetDevicePropertyW(
+                let has_conn_prop = SetupDiGetDevicePropertyW(
                     hdevinfo,
                     &dev_info,
                     &DEVPKEY_IS_CONNECTED,
@@ -240,11 +248,20 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
                     None,
                     0,
                 )
-                .is_ok()
-                    && conn_buf[0] != 0;
+                .is_ok();
+                let is_connected = has_conn_prop && conn_buf[0] != 0;
 
-                if is_connected && has_cid {
-                    connected_containers.insert(cid_buf);
+                if has_cid {
+                    if is_connected {
+                        connected_containers.insert(cid_buf);
+                    } else if has_conn_prop {
+                        let upper_inst = inst_id.to_ascii_uppercase();
+                        if upper_inst.starts_with("BTHENUM\\DEV_")
+                            || upper_inst.starts_with("BTHLE\\DEV_")
+                        {
+                            disconnected_containers.insert(cid_buf);
+                        }
+                    }
                 }
 
                 let mut prop_type = DEVPROPTYPE(0);
@@ -267,7 +284,8 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
                     if let Some(clean_name) = read_friendly_name(hdevinfo, &dev_info) {
                         battery_candidates.push((cid_buf, clean_name, batt_buf[0]));
                     }
-                } else if bt_gamepad_name.is_none()
+                } else if is_connected
+                    && bt_gamepad_name.is_none()
                     && let Some(fname) = read_friendly_name(hdevinfo, &dev_info)
                 {
                     let lower = fname.to_ascii_lowercase();
@@ -292,6 +310,7 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
 
     for (cid, clean_name, battery) in battery_candidates {
         if !connected_containers.contains(&cid)
+            || disconnected_containers.contains(&cid)
             || !emitted_containers.insert(cid)
             || !seen_names.insert(clean_name.to_ascii_lowercase())
         {
@@ -315,20 +334,18 @@ fn read_bluetooth_devices_win() -> Vec<BluetoothDevice> {
             let ok = unsafe {
                 XInputGetBatteryInformation(slot, BATTERY_DEVTYPE_GAMEPAD, &mut batt)
             } == 0;
-            let pct = if ok
-                && batt.BatteryType != BATTERY_TYPE_DISCONNECTED
-                && batt.BatteryType != BATTERY_TYPE_UNKNOWN
-            {
-                Some(match batt.BatteryLevel {
-                    x if x == BATTERY_LEVEL_EMPTY => 10,
-                    x if x == BATTERY_LEVEL_LOW => 35,
-                    x if x == BATTERY_LEVEL_MEDIUM => 70,
-                    x if x == BATTERY_LEVEL_FULL => 100,
-                    _ => 100,
-                })
-            } else {
-                None
-            };
+            // Strictly require real wireless battery (alkaline / NiMH). Plugged-in USB/2.4GHz
+            // receivers report BATTERY_TYPE_WIRED + FULL even when the gamepad itself is off.
+            if !ok || !is_wireless_xinput_battery_type(batt.BatteryType.0) {
+                continue;
+            }
+            let pct = Some(match batt.BatteryLevel {
+                x if x == BATTERY_LEVEL_EMPTY => 10,
+                x if x == BATTERY_LEVEL_LOW => 35,
+                x if x == BATTERY_LEVEL_MEDIUM => 70,
+                x if x == BATTERY_LEVEL_FULL => 100,
+                _ => 100,
+            });
             let name = bt_gamepad_name
                 .clone()
                 .unwrap_or_else(|| format!("Mando {}", slot + 1));
@@ -393,5 +410,14 @@ mod tests {
         assert!(is_valid_peripheral_container(&[
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
         ]));
+    }
+
+    #[test]
+    fn rejects_wired_and_disconnected_xinput_battery_types() {
+        assert!(!is_wireless_xinput_battery_type(0)); // DISCONNECTED
+        assert!(!is_wireless_xinput_battery_type(1)); // WIRED / USB dongle
+        assert!(!is_wireless_xinput_battery_type(255)); // UNKNOWN
+        assert!(is_wireless_xinput_battery_type(2)); // ALKALINE
+        assert!(is_wireless_xinput_battery_type(3)); // NIMH
     }
 }

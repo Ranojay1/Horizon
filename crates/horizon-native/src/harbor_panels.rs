@@ -63,10 +63,11 @@ pub fn render_launcher(
     snap: &AppSnapshot,
     dock_rect: Rect,
     prog: f32,
+    cursor: Option<horizon_ui::geom::Point>,
 ) {
     let sc = 0.94 + 0.06 * prog;
     let w = 556.0 * sc;
-    let h = 420.0 * sc;
+    let h = 424.0 * sc;
     let x = dock_rect.center_x() - w * 0.5;
     let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 16.0;
     let panel = Rect::new(x, y, w, h);
@@ -145,6 +146,7 @@ pub fn render_launcher(
             TextAlign::Left,
         );
     } else {
+        let list_bottom = panel.bottom() - 66.0;
         let has_scrollbar = view.search_results.len() > LAUNCHER_VISIBLE_ROWS;
         let row_w = panel.w - pad * 2.0 - if has_scrollbar { 8.0 } else { 0.0 };
         if !view.search_results.is_empty() {
@@ -154,7 +156,7 @@ pub fn render_launcher(
                 row_w,
                 LAUNCHER_ROW_H,
             );
-            if sel_rect.y >= list_top - 2.0 && sel_rect.bottom() <= panel.bottom() - 26.0 {
+            if sel_rect.y >= list_top - 2.0 && sel_rect.bottom() <= list_bottom {
                 gpu.fill_rounded_rect(sel_rect, row_r, Color::rgba(1.0, 1.0, 1.0, 0.10 * prog));
             }
         }
@@ -167,7 +169,7 @@ pub fn render_launcher(
             .skip(view.launcher_scroll)
             .take(LAUNCHER_VISIBLE_ROWS)
         {
-            if ry + LAUNCHER_ROW_H > panel.bottom() - 26.0 {
+            if ry + LAUNCHER_ROW_H > list_bottom {
                 break;
             }
             let row = Rect::new(panel.x + pad, ry, row_w, LAUNCHER_ROW_H);
@@ -277,7 +279,7 @@ pub fn render_launcher(
         if has_scrollbar {
             let total = view.search_results.len() as f32;
             let visible = LAUNCHER_VISIBLE_ROWS as f32;
-            let track_h = (panel.bottom() - 30.0 - list_top).max(40.0);
+            let track_h = (list_bottom - list_top).max(40.0);
             let track_r = Rect::new(panel.right() - 8.0, list_top + 2.0, 3.0, track_h - 4.0);
             gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * prog));
             let thumb_h = (track_r.h * (visible / total)).clamp(20.0, track_r.h);
@@ -292,15 +294,157 @@ pub fn render_launcher(
         }
     }
 
-    gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, panel.bottom() - 26.0);
-    gpu.draw_text(
-        "Enter abrir · Ctrl+Shift+Enter admin · Ctrl+O ubicación · Esc cerrar",
-        Rect::new(panel.x + pad, panel.bottom() - 23.0, panel.w - pad * 2.0, 18.0),
-        9.5,
-        Color::TEXT_MUTED.with_alpha(prog),
-        FontKind::Mono,
-        TextAlign::Center,
+    // Quick shortcuts + Horizon Settings + Power actions bar
+    let bar_top = panel.bottom() - 62.0;
+    gpu.draw_hairline_h(panel.x + pad, panel.right() - pad, bar_top);
+    let btn_sz = 28.0;
+    let btn_gap = 5.0;
+    let btn_y = bar_top + 6.0;
+    let mut hovered_hint: Option<&'static str> = None;
+
+    let quick_items: &[(VectorIcon, &'static str, &'static str)] = &[
+        (VectorIcon::Folder, "explorer", "Explorador de archivos"),
+        (VectorIcon::Cpu, "taskmgr", "Administrador de tareas"),
+        (VectorIcon::Terminal, "terminal", "Terminal"),
+        (VectorIcon::Camera, "snip", "Captura / Recortes"),
+        (VectorIcon::Trash, "recycle_bin", "Papelera de reciclaje"),
+        (VectorIcon::ExternalLink, "settings", "Configuración de Windows"),
+    ];
+    let mut bx = panel.x + pad;
+    for &(icon, act, hint) in quick_items {
+        let br = Rect::new(bx, btn_y, btn_sz, btn_sz);
+        let hov = cursor.map(|c| br.contains(c)).unwrap_or(false);
+        if hov {
+            hovered_hint = Some(hint);
+        }
+        gpu.fill_rounded_rect(
+            br,
+            8.0,
+            Color::rgba(1.0, 1.0, 1.0, if hov { 0.14 * prog } else { 0.05 * prog }),
+        );
+        draw_vector_icon(
+            gpu,
+            icon,
+            br.inset(6.5),
+            if hov {
+                Color::TEXT_PRIMARY.with_alpha(prog)
+            } else {
+                Color::TEXT_SECONDARY.with_alpha(prog)
+            },
+        );
+        view.hit_map.push(br, HarborAction::RunSystemAction(act));
+        bx += btn_sz + btn_gap;
+    }
+
+    // Combined Settings button for Zenith + Harbor
+    let set_r = Rect::new(bx + 2.0, btn_y, 76.0, btn_sz);
+    let set_hov = cursor.map(|c| set_r.contains(c)).unwrap_or(false);
+    if set_hov {
+        hovered_hint = Some("Ajustes de Horizon (Zenith + Harbor)");
+    }
+    gpu.fill_rounded_rect(
+        set_r,
+        8.0,
+        Color::rgba(1.0, 1.0, 1.0, if set_hov { 0.16 * prog } else { 0.07 * prog }),
     );
+    draw_vector_icon(
+        gpu,
+        VectorIcon::Settings,
+        Rect::new(set_r.x + 8.0, set_r.center_y() - 7.0, 14.0, 14.0),
+        if set_hov {
+            Color::TEXT_PRIMARY.with_alpha(prog)
+        } else {
+            Color::TEXT_SECONDARY.with_alpha(prog)
+        },
+    );
+    gpu.draw_text(
+        "Ajustes",
+        Rect::new(set_r.x + 25.0, set_r.y, set_r.w - 30.0, set_r.h),
+        10.5,
+        if set_hov {
+            Color::TEXT_PRIMARY.with_alpha(prog)
+        } else {
+            Color::TEXT_SECONDARY.with_alpha(prog)
+        },
+        FontKind::BodyMedium,
+        TextAlign::Left,
+    );
+    view.hit_map.push(set_r, HarborAction::ToggleSettings);
+
+    // Right-aligned power actions (with 2-click safety confirmation for restart/shutdown)
+    let power_items: &[(VectorIcon, &'static str, &'static str, bool)] = &[
+        (VectorIcon::Lock, "lock", "Bloquear equipo", false),
+        (VectorIcon::Moon, "sleep", "Suspender equipo", false),
+        (VectorIcon::RotateCcw, "restart", "Reiniciar equipo", true),
+        (VectorIcon::Power, "shutdown", "Apagar equipo", true),
+    ];
+    let power_w = power_items.len() as f32 * btn_sz + (power_items.len() - 1) as f32 * btn_gap;
+    let mut px = panel.right() - pad - power_w;
+    gpu.draw_hairline_v(px - 8.0, btn_y + 4.0, btn_y + btn_sz - 4.0);
+    let pending_act = view.pending_power_confirm.map(|(a, _)| a);
+    for &(icon, act, hint, is_danger) in power_items {
+        let br = Rect::new(px, btn_y, btn_sz, btn_sz);
+        let hov = cursor.map(|c| br.contains(c)).unwrap_or(false);
+        let armed = pending_act == Some(act);
+        if hov {
+            hovered_hint = Some(hint);
+        }
+        let bg = if armed {
+            Color::DANGER.with_alpha(0.32 * prog)
+        } else if is_danger && hov {
+            Color::DANGER.with_alpha(0.18 * prog)
+        } else if hov {
+            Color::rgba(1.0, 1.0, 1.0, 0.14 * prog)
+        } else {
+            Color::rgba(1.0, 1.0, 1.0, 0.05 * prog)
+        };
+        gpu.fill_rounded_rect(br, 8.0, bg);
+        let fg = if armed || (is_danger && hov) {
+            Color::DANGER.with_alpha(prog)
+        } else if hov {
+            Color::TEXT_PRIMARY.with_alpha(prog)
+        } else {
+            Color::TEXT_SECONDARY.with_alpha(prog)
+        };
+        draw_vector_icon(gpu, icon, br.inset(6.5), fg);
+        view.hit_map.push(br, HarborAction::RunSystemAction(act));
+        px += btn_sz + btn_gap;
+    }
+
+    let footer_r = Rect::new(panel.x + pad, panel.bottom() - 22.0, panel.w - pad * 2.0, 17.0);
+    if let Some(armed) = pending_act {
+        let msg = if armed == "restart" {
+            "Pulsa otra vez el botón para reiniciar el PC"
+        } else {
+            "Pulsa otra vez el botón para apagar el PC"
+        };
+        gpu.draw_text(
+            msg,
+            footer_r,
+            9.8,
+            Color::DANGER.with_alpha(prog),
+            FontKind::BodySemiBold,
+            TextAlign::Center,
+        );
+    } else if let Some(hint) = hovered_hint {
+        gpu.draw_text(
+            hint,
+            footer_r,
+            9.8,
+            Color::TEXT_SECONDARY.with_alpha(prog),
+            FontKind::BodyMedium,
+            TextAlign::Center,
+        );
+    } else {
+        gpu.draw_text(
+            "Rueda desplazarse · Enter abrir · Ctrl+Shift+Enter admin · Esc cerrar",
+            footer_r,
+            9.3,
+            Color::TEXT_MUTED.with_alpha(prog),
+            FontKind::Mono,
+            TextAlign::Center,
+        );
+    }
     gpu.pop_clip();
 }
 

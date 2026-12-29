@@ -1,5 +1,7 @@
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::HashSet;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -291,7 +293,7 @@ pub fn detect_url(input: &str) -> Option<String> {
 
 pub fn build_search_results(
     query: &str,
-    windows: &[crate::windows_mgr::WindowItem],
+    _windows: &[crate::windows_mgr::WindowItem],
     apps: &[LauncherApp],
     frecency: &HashMap<String, u32>,
     max_items: usize,
@@ -320,37 +322,15 @@ pub fn build_search_results(
         });
     }
 
-    let mut seen_apps: HashSet<String> = HashSet::new();
-    for win in windows {
-        let base = fuzzy_score(q, &win.app_name)
-            .into_iter()
-            .chain(fuzzy_score(q, &win.title).map(|s| s - 40))
-            .max();
-        if let Some(score) = base {
-            seen_apps.insert(win.app_id.clone());
-            results.push(SearchEntry {
-                title: win.app_name.clone(),
-                subtitle: win.title.clone(),
-                badge: "ABIERTA",
-                score: score + if q.is_empty() { 400 } else { 180 },
-                kind: SearchEntryKind::Window {
-                    hwnd: win.hwnd,
-                    subtitle: win.title.clone(),
-                },
-            });
-        }
-    }
-
     for app in apps {
         if let Some(score) = fuzzy_score(q, &app.name) {
             let norm = app.path.to_ascii_lowercase();
             let boost = (frecency.get(&norm).copied().unwrap_or(0) as i32).min(20) * 18;
-            let open_penalty = if seen_apps.contains(&norm) { -300 } else { 0 };
             results.push(SearchEntry {
                 title: app.name.clone(),
                 subtitle: "Aplicación".to_string(),
                 badge: "APP",
-                score: score + boost + open_penalty,
+                score: score + boost,
                 kind: SearchEntryKind::App {
                     path: app.path.clone(),
                     target_exe: app.target_exe.clone(),
@@ -368,6 +348,8 @@ pub fn build_search_results(
         ("Configuración", "settings", "Abrir Ajustes de Windows"),
         ("Explorador de archivos", "explorer", "Abrir Explorador"),
         ("Administrador de tareas", "taskmgr", "Ver procesos y rendimiento"),
+        ("Terminal", "terminal", "Abrir Windows Terminal / PowerShell"),
+        ("Recortes / Captura", "snip", "Capturar pantalla"),
         ("Papelera de reciclaje", "recycle_bin", "Abrir Papelera"),
     ];
 
@@ -726,6 +708,20 @@ pub fn run_system_action(action: &str) -> Result<(), String> {
                     .arg(r"C:\Windows\System32\Taskmgr.exe")
                     .creation_flags(DETACHED)
                     .spawn();
+            }
+            "terminal" => {
+                if Command::new("wt.exe")
+                    .creation_flags(DETACHED)
+                    .spawn()
+                    .is_err()
+                {
+                    let _ = Command::new("powershell.exe")
+                        .creation_flags(DETACHED)
+                        .spawn();
+                }
+            }
+            "snip" => {
+                crate::windows_mgr::launch_app("ms-screenclip:", false)?;
             }
             "recycle_bin" => {
                 let _ = Command::new("explorer.exe")

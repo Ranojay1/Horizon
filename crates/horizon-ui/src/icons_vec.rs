@@ -51,6 +51,11 @@ pub enum VectorIcon {
     PhoneCall,
     PhoneOff,
     Video,
+    Terminal,
+    Camera,
+    Lock,
+    Moon,
+    Power,
 }
 
 /// Draws crisp, uniform 1.5px Direct2D geometric icons (zero emojis, zero bitmaps).
@@ -516,6 +521,80 @@ pub fn draw_vector_icon(gpu: &GpuSurface, icon: VectorIcon, rect: Rect, color: C
                 (cx + 6.8 * u, cy + 3.4 * u),
                 color,
             );
+        }
+        VectorIcon::Terminal => {
+            gpu.stroke_rounded_rect_round(
+                Rect::new(cx - 6.6 * u, cy - 5.0 * u, 13.2 * u, 10.0 * u),
+                1.8 * u,
+                color,
+                sw,
+            );
+            gpu.draw_line_round(cx - 3.6 * u, cy - 1.8 * u, cx - 1.2 * u, cy + 0.2 * u, color, sw);
+            gpu.draw_line_round(cx - 1.2 * u, cy + 0.2 * u, cx - 3.6 * u, cy + 2.2 * u, color, sw);
+            gpu.draw_line_round(cx + 0.6 * u, cy + 2.2 * u, cx + 3.6 * u, cy + 2.2 * u, color, sw);
+        }
+        VectorIcon::Camera => {
+            gpu.stroke_rounded_rect_round(
+                Rect::new(cx - 6.6 * u, cy - 3.6 * u, 13.2 * u, 8.8 * u),
+                1.8 * u,
+                color,
+                sw,
+            );
+            gpu.draw_line_round(cx - 2.6 * u, cy - 3.6 * u, cx - 1.8 * u, cy - 5.6 * u, color, sw);
+            gpu.draw_line_round(cx - 1.8 * u, cy - 5.6 * u, cx + 1.8 * u, cy - 5.6 * u, color, sw);
+            gpu.draw_line_round(cx + 1.8 * u, cy - 5.6 * u, cx + 2.6 * u, cy - 3.6 * u, color, sw);
+            gpu.stroke_circle(cx, cy + 0.8 * u, 2.5 * u, color, sw);
+        }
+        VectorIcon::Lock => {
+            gpu.stroke_rounded_rect_round(
+                Rect::new(cx - 4.8 * u, cy - 0.8 * u, 9.6 * u, 6.8 * u),
+                1.6 * u,
+                color,
+                sw,
+            );
+            gpu.draw_line_round(cx - 2.8 * u, cy - 0.8 * u, cx - 2.8 * u, cy - 3.6 * u, color, sw);
+            gpu.draw_line_round(cx + 2.8 * u, cy - 0.8 * u, cx + 2.8 * u, cy - 3.6 * u, color, sw);
+            gpu.draw_line_round(cx - 2.8 * u, cy - 3.6 * u, cx - 1.2 * u, cy - 5.6 * u, color, sw);
+            gpu.draw_line_round(cx - 1.2 * u, cy - 5.6 * u, cx + 1.2 * u, cy - 5.6 * u, color, sw);
+            gpu.draw_line_round(cx + 1.2 * u, cy - 5.6 * u, cx + 2.8 * u, cy - 3.6 * u, color, sw);
+            gpu.fill_circle(cx, cy + 2.6 * u, 1.1 * u, color);
+        }
+        VectorIcon::Moon => {
+            let pts = [
+                (cx + 1.4 * u, cy - 5.6 * u),
+                (cx - 3.0 * u, cy - 4.0 * u),
+                (cx - 4.8 * u, cy + 0.2 * u),
+                (cx - 2.6 * u, cy + 4.4 * u),
+                (cx + 1.8 * u, cy + 5.6 * u),
+                (cx + 5.4 * u, cy + 3.2 * u),
+            ];
+            for w in pts.windows(2) {
+                gpu.draw_line_round(w[0].0, w[0].1, w[1].0, w[1].1, color, sw);
+            }
+            let inner = [
+                (cx + 1.4 * u, cy - 5.6 * u),
+                (cx + 0.0 * u, cy - 1.6 * u),
+                (cx + 1.8 * u, cy + 2.0 * u),
+                (cx + 5.4 * u, cy + 3.2 * u),
+            ];
+            for w in inner.windows(2) {
+                gpu.draw_line_round(w[0].0, w[0].1, w[1].0, w[1].1, color, sw);
+            }
+        }
+        VectorIcon::Power => {
+            let r = 5.2 * u;
+            let ocy = cy + 0.6 * u;
+            let segs = 10;
+            let start = -std::f32::consts::FRAC_PI_2 + 0.62;
+            let end = start + std::f32::consts::TAU - 1.24;
+            for i in 0..segs {
+                let t0 = start + (end - start) * (i as f32 / segs as f32);
+                let t1 = start + (end - start) * ((i + 1) as f32 / segs as f32);
+                let (s0, c0) = t0.sin_cos();
+                let (s1, c1) = t1.sin_cos();
+                gpu.draw_line_round(cx + c0 * r, ocy + s0 * r, cx + c1 * r, ocy + s1 * r, color, sw);
+            }
+            gpu.draw_line_round(cx, cy - 6.0 * u, cx, cy - 0.6 * u, color, sw);
         }
     }
 }

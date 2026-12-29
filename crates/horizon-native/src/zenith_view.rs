@@ -85,7 +85,6 @@ pub enum ZenithAction {
     ChatReset,
     ChatToggleMode,
     ChatRunAction(usize, usize),
-    OpenSettings,
 }
 
 pub struct ZenithView {
@@ -908,28 +907,6 @@ impl ZenithView {
             draw_vector_icon(gpu, tab.icon(), r.inset(7.5), col);
             self.hit_map.push(r, ZenithAction::SelectTab(*tab));
         }
-
-        let set_r = Rect::new(pill.right() - pad - 60.0, tab_y + 2.0, 28.0, 28.0);
-        let set_hovered = self.hover == Some(ZenithAction::OpenSettings);
-        if set_hovered {
-            gpu.fill_circle(
-                set_r.center_x(),
-                set_r.center_y(),
-                14.0,
-                Color::rgba(1.0, 1.0, 1.0, 0.12 * a),
-            );
-        }
-        draw_vector_icon(
-            gpu,
-            VectorIcon::Settings,
-            set_r.inset(6.0),
-            if set_hovered {
-                Color::TEXT_PRIMARY.with_alpha(a)
-            } else {
-                Color::TEXT_MUTED.with_alpha(a)
-            },
-        );
-        self.hit_map.push(set_r, ZenithAction::OpenSettings);
 
         let close_r = Rect::new(pill.right() - pad - 28.0, tab_y + 2.0, 28.0, 28.0);
         let close_hovered = self.hover == Some(ZenithAction::ToggleExpand);

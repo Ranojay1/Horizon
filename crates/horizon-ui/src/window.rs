@@ -8,15 +8,18 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetCursorPos,
-    GetWindowLongW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
+    DispatchMessageW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
     RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED,
@@ -366,6 +369,9 @@ impl OverlayWindow {
 
     pub fn set_activatable(&mut self, activatable: bool) {
         if self.activatable == activatable {
+            if activatable {
+                self.force_focus();
+            }
             return;
         }
         self.activatable = activatable;
@@ -377,7 +383,45 @@ impl OverlayWindow {
                 ex |= WS_EX_NOACTIVATE.0;
             }
             let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex as i32);
-            if activatable {
+        }
+        if activatable {
+            self.force_focus();
+        }
+    }
+
+    pub fn force_focus(&self) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0 && fg_tid != cur_tid;
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+            }
+            let _ = BringWindowToTop(self.hwnd);
+            let _ = SetForegroundWindow(self.hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+            if GetForegroundWindow().0 != self.hwnd.0 {
+                let unlock = [INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0xE8),
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0x484F_525A,
+                        },
+                    },
+                }];
+                let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
                 let _ = SetForegroundWindow(self.hwnd);
             }
         }
