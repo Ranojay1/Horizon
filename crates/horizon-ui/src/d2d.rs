@@ -1,5 +1,6 @@
-use crate::color::Color;
-use crate::geom::Rect;
+use crate::backdrop::{WinCompBackdropContext, WinCompSurfaceBackdrop};
+use crate::color::{Color, ThemePalette};
+use crate::geom::{Point, Rect};
 use horizon_core::icons::BgraBitmap;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,18 +9,21 @@ use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1GradientStopCollection,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PROPERTY_TYPE_ENUM,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1BitmapBrush1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
     ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -120,6 +124,7 @@ struct SharedGpu {
     dxgi_device: IDXGIDevice,
     dxgi_factory: IDXGIFactory2,
     dcomp_device: IDCompositionDevice,
+    wincomp: Option<WinCompBackdropContext>,
     d2d_factory_base: ID2D1Factory,
     _d2d_device: ID2D1Device,
     dc: ID2D1DeviceContext,
@@ -128,9 +133,88 @@ struct SharedGpu {
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
     grain_brush: Option<ID2D1BitmapBrush1>,
-    specular_stops: Option<ID2D1GradientStopCollection>,
+    shadow_bmp: Option<ID2D1Bitmap1>,
     bitmap_cache: HashMap<String, ID2D1Bitmap1>,
     format_cache: HashMap<(u8, u32, u8, bool), IDWriteTextFormat>,
+}
+
+/// Bakes a single 128x128 GPU Gaussian soft drop-shadow texture once at startup (64 KB VRAM)
+/// so every panel gets silky macOS-grade 9-slice elevation shadows without per-frame blur cost.
+unsafe fn bake_soft_shadow_bitmap(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+) -> Option<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..Default::default()
+    };
+    let size = D2D_SIZE_U {
+        width: 128,
+        height: 128,
+    };
+    let src = unsafe { dc.CreateBitmap(size, None, 0, &props).ok()? };
+    let dst = unsafe { dc.CreateBitmap(size, None, 0, &props).ok()? };
+    let blur = unsafe { dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()? };
+
+    unsafe {
+        dc.SetTarget(&src);
+        dc.BeginDraw();
+        dc.Clear(Some(&to_d2d_color(Color::TRANSPARENT)));
+        brush.SetColor(&to_d2d_color(Color::rgba(0.0, 0.0, 0.0, 1.0)));
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 28.0,
+                top: 28.0,
+                right: 100.0,
+                bottom: 100.0,
+            },
+            radiusX: 20.0,
+            radiusY: 20.0,
+        };
+        dc.FillRoundedRectangle(&rr, brush);
+        if dc.EndDraw(None, None).is_err() {
+            dc.SetTarget(None);
+            return None;
+        }
+
+        blur.SetInput(0, &src, true);
+        let sigma: f32 = 10.0;
+        let _ = blur.SetValue(
+            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+            D2D1_PROPERTY_TYPE_FLOAT,
+            &sigma.to_le_bytes(),
+        );
+        let border_mode: u32 = D2D1_BORDER_MODE_SOFT.0 as u32;
+        let _ = blur.SetValue(
+            D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+            D2D1_PROPERTY_TYPE_ENUM,
+            &border_mode.to_le_bytes(),
+        );
+        let Ok(output) = blur.GetOutput() else {
+            dc.SetTarget(None);
+            return None;
+        };
+
+        dc.SetTarget(&dst);
+        dc.BeginDraw();
+        dc.Clear(Some(&to_d2d_color(Color::TRANSPARENT)));
+        dc.DrawImage(
+            &output,
+            None,
+            None,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+        );
+        let ok = dc.EndDraw(None, None).is_ok();
+        dc.SetTarget(None);
+        if ok { Some(dst) } else { None }
+    }
 }
 
 /// Shared single-device GPU context reused by both Zenith and Harbor surfaces
@@ -250,23 +334,8 @@ impl GpuContext {
                         .inspect(|b| b.SetOpacity(0.24))
                 });
 
-            let spec_stops_arr = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, 0.065)),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, 0.005)),
-                },
-            ];
-            let specular_stops = rt
-                .CreateGradientStopCollection(
-                    &spec_stops_arr,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )
-                .ok();
+            let wincomp = WinCompBackdropContext::new().ok();
+            let shadow_bmp = bake_soft_shadow_bitmap(&dc, &brush);
 
             Ok(Self {
                 shared: Rc::new(RefCell::new(SharedGpu {
@@ -274,6 +343,7 @@ impl GpuContext {
                     dxgi_device,
                     dxgi_factory,
                     dcomp_device,
+                    wincomp,
                     d2d_factory_base,
                     _d2d_device: d2d_device,
                     dc,
@@ -282,7 +352,7 @@ impl GpuContext {
                     brush,
                     round_stroke,
                     grain_brush,
-                    specular_stops,
+                    shadow_bmp,
                     bitmap_cache: HashMap::new(),
                     format_cache: HashMap::new(),
                 })),
@@ -308,15 +378,26 @@ impl GpuContext {
     }
 }
 
+enum SurfaceHost {
+    WinComp(WinCompSurfaceBackdrop),
+    DComp {
+        _target: IDCompositionTarget,
+        _visual: IDCompositionVisual,
+    },
+}
+
 pub struct GpuSurface {
     shared: Rc<RefCell<SharedGpu>>,
     swap_chain: IDXGISwapChain1,
     backbuffer: Option<ID2D1Bitmap1>,
-    _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
+    host: SurfaceHost,
     width_px: u32,
     height_px: u32,
     dpi_scale: f32,
+    theme: ThemePalette,
+    cursor: Option<Point>,
+    backdrop_enabled: bool,
+    frame_backdrops: RefCell<Vec<(Rect, f32, f32)>>,
 }
 
 impl GpuSurface {
@@ -331,7 +412,7 @@ impl GpuSurface {
         let h = height_px.max(1);
         let scale = dpi_scale.clamp(0.5, 4.0);
 
-        let (swap_chain, dcomp_target, dcomp_visual) = {
+        let (swap_chain, host) = {
             let g = ctx.shared.borrow();
             let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
@@ -354,22 +435,34 @@ impl GpuSurface {
                     .dxgi_factory
                     .CreateSwapChainForComposition(&g.dxgi_device, &sc_desc, None)
                     .map_err(|e| format!("CreateSwapChainForComposition failed: {}", e))?;
-                let dcomp_target = g
-                    .dcomp_device
-                    .CreateTargetForHwnd(hwnd, true)
-                    .map_err(|e| format!("CreateTargetForHwnd failed: {}", e))?;
-                let dcomp_visual = g
-                    .dcomp_device
-                    .CreateVisual()
-                    .map_err(|e| format!("CreateVisual failed: {}", e))?;
-                dcomp_visual
-                    .SetContent(&swap_chain)
-                    .map_err(|e| e.to_string())?;
-                dcomp_target
-                    .SetRoot(&dcomp_visual)
-                    .map_err(|e| e.to_string())?;
-                g.dcomp_device.Commit().map_err(|e| e.to_string())?;
-                (swap_chain, dcomp_target, dcomp_visual)
+
+                let host = if let Some(ref wc_ctx) = g.wincomp
+                    && let Ok(wc_surf) =
+                        WinCompSurfaceBackdrop::new(wc_ctx, hwnd, &swap_chain, w, h)
+                {
+                    SurfaceHost::WinComp(wc_surf)
+                } else {
+                    let dcomp_target = g
+                        .dcomp_device
+                        .CreateTargetForHwnd(hwnd, true)
+                        .map_err(|e| format!("CreateTargetForHwnd failed: {}", e))?;
+                    let dcomp_visual = g
+                        .dcomp_device
+                        .CreateVisual()
+                        .map_err(|e| format!("CreateVisual failed: {}", e))?;
+                    dcomp_visual
+                        .SetContent(&swap_chain)
+                        .map_err(|e| e.to_string())?;
+                    dcomp_target
+                        .SetRoot(&dcomp_visual)
+                        .map_err(|e| e.to_string())?;
+                    g.dcomp_device.Commit().map_err(|e| e.to_string())?;
+                    SurfaceHost::DComp {
+                        _target: dcomp_target,
+                        _visual: dcomp_visual,
+                    }
+                };
+                (swap_chain, host)
             }
         };
 
@@ -377,14 +470,36 @@ impl GpuSurface {
             shared: Rc::clone(&ctx.shared),
             swap_chain,
             backbuffer: None,
-            _dcomp_target: dcomp_target,
-            _dcomp_visual: dcomp_visual,
+            host,
             width_px: w,
             height_px: h,
             dpi_scale: scale,
+            theme: ThemePalette::dark(),
+            cursor: None,
+            backdrop_enabled: true,
+            frame_backdrops: RefCell::new(Vec::with_capacity(4)),
         };
         surface.bind_backbuffer()?;
         Ok(surface)
+    }
+
+    pub fn set_frame_context(
+        &mut self,
+        theme: ThemePalette,
+        cursor: Option<Point>,
+        backdrop_enabled: bool,
+    ) {
+        self.theme = theme;
+        self.cursor = cursor;
+        self.backdrop_enabled = backdrop_enabled;
+    }
+
+    pub fn theme(&self) -> ThemePalette {
+        self.theme
+    }
+
+    pub fn has_real_blur(&self) -> bool {
+        matches!(self.host, SurfaceHost::WinComp(_))
     }
 
     fn bind_backbuffer(&mut self) -> Result<(), String> {
@@ -432,6 +547,9 @@ impl GpuSurface {
                         .map_err(|e| format!("ResizeBuffers failed: {}", e))?;
                     self.width_px = w;
                     self.height_px = h;
+                    if let SurfaceHost::WinComp(ref wc) = self.host {
+                        wc.resize(w, h);
+                    }
                 }
                 self.dpi_scale = scale;
             }
@@ -447,6 +565,7 @@ impl GpuSurface {
     }
 
     pub fn begin_draw(&self) {
+        self.frame_backdrops.borrow_mut().clear();
         let g = self.shared.borrow();
         unsafe {
             g.dc.SetDpi(96.0 * self.dpi_scale, 96.0 * self.dpi_scale);
@@ -466,8 +585,17 @@ impl GpuSurface {
             let end_res = g.dc.EndDraw(None, None);
             g.dc.SetTarget(None);
             end_res.map_err(|e| format!("EndDraw failed: {}", e))?;
+            if let SurfaceHost::WinComp(ref wc) = self.host {
+                if self.backdrop_enabled {
+                    wc.sync_regions(&self.frame_backdrops.borrow(), self.dpi_scale);
+                } else {
+                    wc.sync_regions(&[], self.dpi_scale);
+                }
+            }
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
-            let _ = g.dcomp_device.Commit();
+            if matches!(self.host, SurfaceHost::DComp { .. }) {
+                let _ = g.dcomp_device.Commit();
+            }
         }
         Ok(())
     }
@@ -666,16 +794,225 @@ impl GpuSurface {
     }
 
     pub fn draw_hairline_h(&self, x1: f32, x2: f32, y: f32) {
-        self.draw_line(x1, y, x2, y, Color::HAIRLINE, 1.0);
+        self.draw_line(x1, y, x2, y, self.theme.hairline, 1.0);
     }
 
     pub fn draw_hairline_v(&self, x: f32, y1: f32, y2: f32) {
-        self.draw_line(x, y1, x, y2, Color::HAIRLINE, 1.0);
+        self.draw_line(x, y1, x, y2, self.theme.hairline, 1.0);
     }
 
-    /// Quiet Apple HIG + MUJI frosted glass surface: layered neutral shadow, graphite base,
-    /// subtle specular top sheen, optional whisper-quiet accent, procedural 2% optical grain,
-    /// crisp 1px glass rim, and top reflection hairline.
+    /// Draws a silky 9-slice GPU Gaussian soft elevation shadow (macOS depth without banding).
+    fn draw_soft_shadow(&self, rect: Rect, radius: f32, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.01 {
+            return;
+        }
+        let g = self.shared.borrow();
+        if let Some(ref bmp) = g.shadow_bmp {
+            let outset = 22.0;
+            let dst = Rect::new(
+                rect.x - outset,
+                rect.y - outset + 6.0,
+                rect.w + outset * 2.0,
+                rect.h + outset * 2.0,
+            );
+            let sc = 38.0_f32; // source corner slice in 128x128 baked shadow bitmap
+            let dc_sz = sc.min(dst.w * 0.5).min(dst.h * 0.5);
+            let sx = [0.0, sc, 128.0 - sc, 128.0];
+            let sy = [0.0, sc, 128.0 - sc, 128.0];
+            let dx = [dst.x, dst.x + dc_sz, dst.right() - dc_sz, dst.right()];
+            let dy = [dst.y, dst.y + dc_sz, dst.bottom() - dc_sz, dst.bottom()];
+            unsafe {
+                for row in 0..3 {
+                    let dh = dy[row + 1] - dy[row];
+                    if dh <= 0.1 {
+                        continue;
+                    }
+                    for col in 0..3 {
+                        let dw = dx[col + 1] - dx[col];
+                        if dw <= 0.1 {
+                            continue;
+                        }
+                        let src_r = D2D_RECT_F {
+                            left: sx[col],
+                            top: sy[row],
+                            right: sx[col + 1],
+                            bottom: sy[row + 1],
+                        };
+                        let dst_r = D2D_RECT_F {
+                            left: dx[col],
+                            top: dy[row],
+                            right: dx[col + 1],
+                            bottom: dy[row + 1],
+                        };
+                        g.dc.DrawBitmap(
+                            bmp,
+                            Some(&dst_r),
+                            a,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            Some(&src_r),
+                            None,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        drop(g);
+        // Fallback when D2D GaussianBlur effect is unavailable
+        self.fill_rounded_rect(
+            Rect::new(rect.x, rect.y + 2.0, rect.w, rect.h + 1.0),
+            radius + 0.5,
+            Color::rgba(0.0, 0.0, 0.0, 0.22 * a),
+        );
+        self.fill_rounded_rect(
+            Rect::new(rect.x - 1.5, rect.y + 6.0, rect.w + 3.0, rect.h + 2.0),
+            radius + 2.5,
+            Color::rgba(0.0, 0.0, 0.0, 0.14 * a),
+        );
+        self.fill_rounded_rect(
+            Rect::new(rect.x - 3.5, rect.y + 11.0, rect.w + 7.0, rect.h + 4.0),
+            radius + 5.0,
+            Color::rgba(0.0, 0.0, 0.0, 0.08 * a),
+        );
+    }
+
+    /// Draws an ambient radial color wash clipped to a rounded rect (album-art Liquid Glass glow).
+    pub fn draw_ambient_radial_glow(
+        &self,
+        rect: Rect,
+        radius: f32,
+        center: (f32, f32),
+        rx: f32,
+        ry: f32,
+        color: Color,
+    ) {
+        if color.a <= 0.004 || rx <= 1.0 || ry <= 1.0 {
+            return;
+        }
+        let g = self.shared.borrow();
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d_color(color),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d_color(color.with_alpha(0.0)),
+            },
+        ];
+        unsafe {
+            let Ok(coll) =
+                g.rt
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            else {
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F {
+                    x: center.0,
+                    y: center.1,
+                },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            let Ok(grad) = g.rt.CreateRadialGradientBrush(&props, None, &coll) else {
+                return;
+            };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(rect),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            g.dc.FillRoundedRectangle(&rr, &grad);
+        }
+    }
+
+    /// Spring-animated iOS/macOS toggle switch with tactile horizontal stretch on press.
+    pub fn draw_toggle_switch(
+        &self,
+        rect: Rect,
+        t: f32,
+        accent_rgb: [f32; 3],
+        hovered: bool,
+        pressed: bool,
+        alpha: f32,
+    ) {
+        let t = t.clamp(0.0, 1.0);
+        let a = alpha.clamp(0.0, 1.0);
+        let r = rect.h * 0.5;
+        let off_col = if hovered {
+            self.theme.surface_active.lerp(self.theme.text_primary, 0.08)
+        } else {
+            self.theme.surface_active
+        };
+        let on_col = Color::from_rgb_f32(accent_rgb, 0.94);
+        let track_col = off_col.lerp(on_col, t).with_alpha(
+            (off_col.a + (on_col.a - off_col.a) * t) * a,
+        );
+        self.fill_rounded_rect(rect, r, track_col);
+        if self.theme.light_t > 0.1 && t < 0.8 {
+            self.stroke_rounded_rect(
+                rect.inset(0.5),
+                (r - 0.5).max(0.0),
+                self.theme.glass_outer_rim.with_alpha((1.0 - t) * a * self.theme.glass_outer_rim.a),
+                1.0,
+            );
+        }
+
+        let pad = 2.5;
+        let knob_h = (rect.h - pad * 2.0).max(6.0);
+        let stretch = if pressed { 2.5 } else { 0.0 };
+        let knob_w = knob_h + stretch;
+        let travel = (rect.w - pad * 2.0 - knob_w).max(0.0);
+        let knob_x = rect.x + pad + travel * t;
+        let knob_y = rect.y + pad;
+        let knob_r = Rect::new(knob_x, knob_y, knob_w, knob_h);
+
+        self.fill_rounded_rect(
+            Rect::new(knob_x, knob_y + 1.0, knob_w, knob_h),
+            knob_h * 0.5,
+            Color::rgba(0.0, 0.0, 0.0, 0.22 * a),
+        );
+        self.fill_rounded_rect(knob_r, knob_h * 0.5, Color::WHITE.with_alpha(a));
+    }
+
+    /// Auto-hiding macOS/Windows 11 pill scrollbar that widens subtly on hover.
+    pub fn draw_scrollbar(
+        &self,
+        track: Rect,
+        content_ratio: f32,
+        scroll_frac: f32,
+        alpha: f32,
+        hovered: bool,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.02 || track.h <= 10.0 {
+            return;
+        }
+        let ratio = content_ratio.clamp(0.01, 1.0);
+        let min_thumb = 20.0_f32.min(track.h);
+        let thumb_h = (track.h * ratio).clamp(min_thumb, track.h);
+        let frac = scroll_frac.clamp(0.0, 1.0);
+        let thumb_y = track.y + (track.h - thumb_h) * frac;
+        let bar_w = if hovered { 4.5 } else { 2.5 };
+        let bar_x = track.right() - bar_w;
+        let col = self
+            .theme
+            .text_muted
+            .with_alpha((if hovered { 0.72 } else { 0.48 }) * a);
+        self.fill_rounded_rect(
+            Rect::new(bar_x, thumb_y, bar_w, thumb_h),
+            bar_w * 0.5,
+            col,
+        );
+    }
+
+    /// Apple Liquid Glass + Windows 11 Fluent 2 frosted surface:
+    /// real Composition backdrop blur (with fallback), 9-slice GPU Gaussian shadow,
+    /// adaptive dark/light translucent tint, specular sheen, optical grain,
+    /// cursor-tracking Fluent Reveal radial border light, and crisp glass rims.
     pub fn draw_glass_panel(
         &self,
         rect: Rect,
@@ -684,69 +1021,38 @@ impl GpuSurface {
         accent_rgb: [f32; 3],
         accent_strength: f32,
     ) {
-        let op = opacity.clamp(0.72, 0.94);
-
-        // Clean 3-layer ambient shadow (depth without mud or glow)
-        self.fill_rounded_rect(
-            Rect::new(rect.x, rect.y + 2.0, rect.w, rect.h + 1.0),
-            radius + 0.5,
-            Color::rgba(0.0, 0.0, 0.0, 0.22),
-        );
-        self.fill_rounded_rect(
-            Rect::new(rect.x - 1.5, rect.y + 6.0, rect.w + 3.0, rect.h + 2.0),
-            radius + 2.5,
-            Color::rgba(0.0, 0.0, 0.0, 0.14),
-        );
-        self.fill_rounded_rect(
-            Rect::new(rect.x - 3.5, rect.y + 11.0, rect.w + 7.0, rect.h + 4.0),
-            radius + 5.0,
-            Color::rgba(0.0, 0.0, 0.0, 0.08),
-        );
-
-        // Neutral graphite base
-        self.fill_rounded_rect(rect, radius, Color::GLASS_BASE.with_alpha(op));
-
-        let had_specular = {
-            let g = self.shared.borrow();
-            if let Some(ref coll) = g.specular_stops {
-                unsafe {
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F {
-                            x: rect.x,
-                            y: rect.y,
-                        },
-                        endPoint: D2D_POINT_2F {
-                            x: rect.x,
-                            y: rect.bottom(),
-                        },
-                    };
-                    if let Ok(grad) = g.rt.CreateLinearGradientBrush(&props, None, coll) {
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: to_d2d_rect(rect),
-                            radiusX: radius,
-                            radiusY: radius,
-                        };
-                        g.dc.FillRoundedRectangle(&rr, &grad);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            } else {
-                false
-            }
-        };
-        if !had_specular {
-            self.fill_linear_gradient_v(
-                rect,
-                radius,
-                Color::rgba(1.0, 1.0, 1.0, 0.065),
-                Color::rgba(1.0, 1.0, 1.0, 0.005),
-            );
+        let t = self.theme;
+        let op_in = opacity.clamp(0.0, 1.0);
+        let real_blur = self.backdrop_enabled && self.has_real_blur();
+        if real_blur && op_in > 0.04 {
+            self.frame_backdrops
+                .borrow_mut()
+                .push((rect, radius, (op_in / 0.72).clamp(0.0, 1.0)));
         }
 
-        // Whisper-quiet system accent wash (never neon)
-        let tint = accent_strength.clamp(0.0, 1.0) * 0.08;
+        // 1. Silky Gaussian drop shadow
+        self.draw_soft_shadow(rect, radius, t.shadow_alpha * (op_in / 0.80).clamp(0.0, 1.0));
+
+        // 2. Adaptive glass base (lighter alpha when real blurred desktop shines behind)
+        let base_op = if real_blur {
+            (op_in * (0.72 + 0.08 * t.light_t)).clamp(0.42, 0.90)
+        } else {
+            op_in.clamp(0.74, 0.95)
+        };
+        self.fill_rounded_rect(rect, radius, t.glass_base.with_alpha(base_op));
+
+        // 3. Top-to-bottom specular sheen (stronger pearlescent finish in light mode)
+        let top_sheen = 0.09 + 0.23 * t.light_t;
+        let bot_sheen = 0.01 + 0.03 * t.light_t;
+        self.fill_linear_gradient_v(
+            rect,
+            radius,
+            Color::rgba(1.0, 1.0, 1.0, top_sheen * (op_in / 0.80).clamp(0.0, 1.0)),
+            Color::rgba(1.0, 1.0, 1.0, bot_sheen * (op_in / 0.80).clamp(0.0, 1.0)),
+        );
+
+        // 4. Optional whisper-quiet accent tint
+        let tint = accent_strength.clamp(0.0, 1.0) * (0.08 + 0.03 * t.light_t);
         if tint > 0.004 {
             self.fill_linear_gradient_v(
                 rect,
@@ -756,7 +1062,7 @@ impl GpuSurface {
             );
         }
 
-        // Single-draw-call procedural optical grain perfectly clipped to rounded corners
+        // 5. Single-draw-call procedural optical grain clipped to rounded corners
         {
             let g = self.shared.borrow();
             if let Some(ref grain_brush) = g.grain_brush {
@@ -768,15 +1074,83 @@ impl GpuSurface {
                     radiusY: inner_r,
                 };
                 unsafe {
+                    grain_brush.SetOpacity(t.grain_opacity);
                     g.dc.FillRoundedRectangle(&rr, grain_brush);
                 }
             }
         }
 
-        // Crisp 1px perimeter hairline rim
-        self.stroke_rounded_rect(rect.inset(0.5), (radius - 0.5).max(0.0), Color::GLASS_RIM, 1.0);
+        // 6. Cursor-tracking Fluent Reveal / Liquid Glass specular highlight
+        if let Some(c) = self.cursor {
+            let expanded = rect.expand(180.0);
+            if expanded.contains(c) && op_in > 0.1 {
+                let glow_a = (0.055 + 0.105 * t.light_t) * (op_in / 0.85).clamp(0.0, 1.0);
+                let rim_a = (0.34 + 0.51 * t.light_t) * (op_in / 0.85).clamp(0.0, 1.0);
+                let g = self.shared.borrow();
+                let rad = 150.0;
+                unsafe {
+                    let fill_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, glow_a)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, 0.0)),
+                        },
+                    ];
+                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: D2D_POINT_2F { x: c.x, y: c.y },
+                        gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+                    if let Ok(fc) = g.rt.CreateGradientStopCollection(
+                        &fill_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) && let Ok(fb) = g.rt.CreateRadialGradientBrush(&props, None, &fc)
+                    {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(rect),
+                            radiusX: radius,
+                            radiusY: radius,
+                        };
+                        g.dc.FillRoundedRectangle(&rr, &fb);
+                    }
 
-        // Delicate top edge specular catchlight
+                    let rim_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, rim_a)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, 0.0)),
+                        },
+                    ];
+                    if let Ok(rc) = g.rt.CreateGradientStopCollection(
+                        &rim_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) && let Ok(rb) = g.rt.CreateRadialGradientBrush(&props, None, &rc)
+                    {
+                        let inner = rect.inset(0.5);
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(inner),
+                            radiusX: (radius - 0.5).max(0.0),
+                            radiusY: (radius - 0.5).max(0.0),
+                        };
+                        g.dc.DrawRoundedRectangle(&rr, &rb, 1.0, None);
+                    }
+                }
+            }
+        }
+
+        // 7. Outer contrast hairline + crisp inner 1px glass rim + top edge specular catchlight
+        self.stroke_rounded_rect(rect, radius, t.glass_outer_rim, 0.75);
+        self.stroke_rounded_rect(rect.inset(0.5), (radius - 0.5).max(0.0), t.glass_rim, 1.0);
+
         let pad = radius.min(rect.w * 0.35);
         if rect.w > pad * 2.0 + 4.0 {
             self.draw_line(
@@ -784,7 +1158,7 @@ impl GpuSurface {
                 rect.y + 0.75,
                 rect.right() - pad,
                 rect.y + 0.75,
-                Color::GLASS_SPECULAR,
+                t.glass_specular,
                 1.0,
             );
         }
@@ -798,16 +1172,17 @@ impl GpuSurface {
         muted: bool,
         active: bool,
     ) {
+        let t = self.theme;
         let frac = fraction.clamp(0.0, 1.0);
         let track_h = 4.0;
         let track_y = rect.center_y() - track_h * 0.5;
         let track = Rect::new(rect.x, track_y, rect.w, track_h);
-        self.fill_rounded_rect(track, track_h * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.13));
+        self.fill_rounded_rect(track, track_h * 0.5, t.surface_active);
 
         let fill_w = (rect.w * frac).max(0.0);
         if fill_w > 1.0 {
             let fill_color = if muted {
-                Color::rgba(1.0, 1.0, 1.0, 0.28)
+                t.text_muted.with_alpha(0.55)
             } else {
                 Color::from_rgb_f32(accent_rgb, 0.94)
             };
@@ -824,16 +1199,18 @@ impl GpuSurface {
             thumb_x,
             rect.center_y() + 1.0,
             thumb_r + 1.0,
-            Color::rgba(0.0, 0.0, 0.0, 0.28),
+            Color::rgba(0.0, 0.0, 0.0, 0.24),
         );
         self.fill_circle(
             thumb_x,
             rect.center_y(),
             thumb_r,
             if muted {
-                Color::rgba(0.75, 0.76, 0.80, 0.92)
+                t.text_secondary
+            } else if t.light_t > 0.5 {
+                Color::WHITE
             } else {
-                Color::TEXT_PRIMARY
+                t.text_primary
             },
         );
     }

@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowsAccent {
     pub accent: String,
@@ -9,6 +9,7 @@ pub struct WindowsAccent {
     pub rgb: [f32; 3],
     pub light_rgb: [f32; 3],
     pub dark_rgb: [f32; 3],
+    pub is_light_theme: bool,
 }
 
 impl Default for WindowsAccent {
@@ -20,6 +21,7 @@ impl Default for WindowsAccent {
             rgb: [0.0, 120.0 / 255.0, 212.0 / 255.0],
             light_rgb: [76.0 / 255.0, 194.0 / 255.0, 1.0],
             dark_rgb: [0.0, 103.0 / 255.0, 192.0 / 255.0],
+            is_light_theme: false,
         }
     }
 }
@@ -44,6 +46,37 @@ fn read_accent_windows() -> WindowsAccent {
     let mut result = WindowsAccent::default();
 
     unsafe {
+        let theme_key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let mut theme_hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(theme_key.as_ptr()),
+            0,
+            KEY_READ,
+            &mut theme_hkey,
+        )
+        .is_ok()
+        {
+            let val_name = to_wide("AppsUseLightTheme");
+            let mut dword: u32 = 0;
+            let mut buf_len = std::mem::size_of::<u32>() as u32;
+            let mut val_type = REG_VALUE_TYPE(0);
+            if RegQueryValueExW(
+                theme_hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(&mut dword as *mut u32 as *mut u8),
+                Some(&mut buf_len),
+            )
+            .is_ok()
+                && val_type == REG_DWORD
+            {
+                result.is_light_theme = dword == 1;
+            }
+            let _ = RegCloseKey(theme_hkey);
+        }
+
         let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(

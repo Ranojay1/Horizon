@@ -8,7 +8,7 @@ use horizon_core::icons;
 use horizon_core::media::active_lyric_index;
 use horizon_core::timers::{TimerMode, TimerStatus};
 use horizon_core::windows_mgr::HideMode;
-use horizon_ui::color::Color;
+use horizon_ui::color::{Color, ThemePalette};
 use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
 use horizon_ui::geom::{HitMap, Point, Rect};
 use horizon_ui::icons_vec::{VectorIcon, draw_vector_icon};
@@ -106,6 +106,13 @@ pub struct ZenithView {
     pub lyric_scroll_idx: Spring,
     pub pill_lyric_slide_y: Spring,
     pub pill_lyric_alpha: Spring,
+    pub theme_light_t: Spring,
+    theme_initialized: bool,
+    compact_state_id: u8,
+    pub compact_fade: Spring,
+    pub timer_mode_x: Spring,
+    pub chat_scroll_at: Option<Instant>,
+    pub chat_sb_alpha: Spring,
     last_lyric_idx: Option<usize>,
     last_lyric_track_key: String,
     pub hit_map: HitMap<ZenithAction>,
@@ -148,6 +155,13 @@ impl ZenithView {
             lyric_scroll_idx: Spring::new(0.0, SpringConfig::suave()),
             pill_lyric_slide_y: Spring::new(0.0, SpringConfig::snappy()),
             pill_lyric_alpha: Spring::new(1.0, SpringConfig::snappy()),
+            theme_light_t: Spring::new(0.0, SpringConfig::apple_quiet()),
+            theme_initialized: false,
+            compact_state_id: 0,
+            compact_fade: Spring::new(1.0, SpringConfig::apple_quiet()),
+            timer_mode_x: Spring::new(0.0, SpringConfig::snappy()),
+            chat_scroll_at: None,
+            chat_sb_alpha: Spring::new(0.0, SpringConfig::apple_quiet()),
             last_lyric_idx: None,
             last_lyric_track_key: String::new(),
             hit_map: HitMap::new(),
@@ -167,6 +181,23 @@ impl ZenithView {
             last_hover_at: None,
             was_hidden: false,
         }
+    }
+
+    pub fn theme(&self) -> ThemePalette {
+        ThemePalette::lerp_dark_light(self.theme_light_t.value)
+    }
+
+    pub fn mark_chat_scrolled(&mut self) {
+        self.chat_scroll_at = Some(Instant::now());
+        self.chat_sb_alpha.set_target(1.0);
+    }
+
+    pub fn scrollbar_needs_fade(&self) -> bool {
+        self.chat_sb_alpha.target > 0.5
+            && self
+                .chat_scroll_at
+                .map(|t| t.elapsed() >= Duration::from_millis(1100))
+                .unwrap_or(true)
     }
 
     pub fn is_fully_hidden(&self) -> bool {
@@ -232,6 +263,7 @@ impl ZenithView {
                     self.chat_scroll =
                         (self.chat_scroll - delta * 34.0).clamp(0.0, self.chat_max_scroll);
                     self.chat_auto_bottom = self.chat_scroll >= self.chat_max_scroll - 8.0;
+                    self.mark_chat_scrolled();
                     return true;
                 }
                 _ => {}
@@ -263,6 +295,10 @@ impl ZenithView {
             || !self.lyric_scroll_idx.is_settled_eps(0.01)
             || !self.pill_lyric_slide_y.is_settled_eps(0.08)
             || !self.pill_lyric_alpha.is_settled_eps(0.005)
+            || !self.theme_light_t.is_settled_eps(0.003)
+            || !self.compact_fade.is_settled_eps(0.005)
+            || !self.timer_mode_x.is_settled_eps(0.003)
+            || !self.chat_sb_alpha.is_settled_eps(0.005)
             || (snap.media.is_playing && !self.is_fully_hidden())
             || snap.timer.is_active()
             || snap.timer.status == TimerStatus::Finished
@@ -350,6 +386,57 @@ impl ZenithView {
             || (snap.config.show_discord_call_hud && snap.discord_voice.channel_name.is_some())
             || snap.incoming_call.is_some();
         let has_timer_pill = timer_compact_label(snap).is_some();
+
+        // Smooth Dynamic Island crossfade when switching compact states (open-ui continuity)
+        let state_id = if snap.incoming_call.is_some() {
+            5
+        } else if has_live_banner {
+            4
+        } else if has_call_hud {
+            3
+        } else if has_timer_pill {
+            2
+        } else if snap.media.has_session {
+            1
+        } else {
+            0
+        };
+        if state_id != self.compact_state_id {
+            self.compact_state_id = state_id;
+            self.compact_fade.value = 0.18;
+            self.compact_fade.velocity = 0.0;
+            self.compact_fade.set_target(1.0);
+        }
+        self.compact_fade.step(dt);
+
+        let theme_target = if snap.resolve_is_light() { 1.0 } else { 0.0 };
+        if !self.theme_initialized {
+            self.theme_light_t.snap(theme_target);
+            self.theme_initialized = true;
+        } else {
+            self.theme_light_t.set_target(theme_target);
+            self.theme_light_t.step(dt);
+        }
+
+        self.timer_mode_x.set_target(if snap.timer.mode == TimerMode::Stopwatch { 1.0 } else { 0.0 });
+        self.timer_mode_x.step(dt);
+
+        let near_chat_edge = cursor
+            .map(|c| {
+                self.expanded
+                    && self.tab == ZenithTab::Chat
+                    && self.last_pill_rect.contains(c)
+                    && c.x >= self.last_pill_rect.right() - 28.0
+            })
+            .unwrap_or(false);
+        let chat_keep = near_chat_edge
+            || self
+                .chat_scroll_at
+                .map(|t| t.elapsed() < Duration::from_millis(1100))
+                .unwrap_or(false);
+        self.chat_sb_alpha
+            .set_target(if self.expanded && self.tab == ZenithTab::Chat && chat_keep { 1.0 } else { 0.0 });
+        self.chat_sb_alpha.step(dt);
         let auto_compact_w = if has_live_banner || has_call_hud {
             428.0
         } else if has_timer_pill {
@@ -506,9 +593,11 @@ impl ZenithView {
         self.hit_map.contains_any(p)
     }
 
-    pub fn render(&mut self, gpu: &mut GpuSurface, snap: &AppSnapshot) {
+    pub fn render(&mut self, gpu: &mut GpuSurface, snap: &AppSnapshot, cursor: Option<Point>) {
         self.hit_map.clear();
         self.last_scrubber_rect = None;
+        let t = self.theme();
+        gpu.set_frame_context(t, cursor, snap.config.real_backdrop_blur);
         let (win_w, _) = gpu.logical_size();
         let base_w = self.width.value.clamp(120.0, (win_w - 16.0).max(120.0));
         let base_h = self.height.value.clamp(28.0, ZENITH_WIN_H - 12.0);
@@ -548,6 +637,26 @@ impl ZenithView {
 
         gpu.draw_glass_panel(pill, radius, snap.config.glass_opacity, tint_rgb, accent_strength);
 
+        // Ambient album-art Liquid Glass reflection (open-ui ref 1648729689)
+        if snap.media.has_session
+            && let Some(rgb) = snap.media.accent_rgb
+            && snap.config.album_tint > 0.01
+        {
+            let glow_alpha = (snap.config.album_tint * (if self.expanded { 0.85 } else { 1.15 })).clamp(0.0, 0.28);
+            let gx = if self.expanded { pill.x + 56.0 } else { pill.x + 28.0 };
+            let gy = if self.expanded { pill.y + 92.0 } else { pill.center_y() };
+            let rx = if self.expanded { 170.0 } else { 96.0 };
+            let ry = if self.expanded { 130.0 } else { 42.0 };
+            gpu.draw_ambient_radial_glow(
+                pill,
+                radius,
+                (gx, gy),
+                rx,
+                ry,
+                Color::from_rgb_f32(rgb, glow_alpha),
+            );
+        }
+
         if self.expanded {
             self.hit_map.push(pill, ZenithAction::PanelBg);
         } else if self.height.value < 90.0 {
@@ -556,7 +665,7 @@ impl ZenithView {
                 gpu.fill_rounded_rect(
                     pill.inset(1.0),
                     (radius - 1.0).max(0.0),
-                    Color::rgba(1.0, 1.0, 1.0, 0.045),
+                    t.surface_subtle,
                 );
             }
         }
@@ -580,7 +689,8 @@ impl ZenithView {
 
         // Compact Dynamic Island pill (priority: Incoming Call -> Live Banner -> Active Call/Discord -> Timer -> Media -> Clock)
         if self.height.value < 105.0 {
-            let compact_a = (1.0 - (self.height.value - 54.0).max(0.0) / 50.0).clamp(0.0, 1.0);
+            let base_a = (1.0 - (self.height.value - 54.0).max(0.0) / 50.0).clamp(0.0, 1.0);
+            let compact_a = (base_a * self.compact_fade.value.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             gpu.push_clip(pill.inset(2.0));
 
             if let Some(ref ic) = snap.incoming_call {
@@ -612,7 +722,7 @@ impl ZenithView {
                     &ic.caller,
                     Rect::new(av_r.right() + 10.0, pill.y + 8.0, pill.w - 134.0, 19.0),
                     12.5,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::BodySemiBold,
                     TextAlign::Left,
                 );
@@ -620,12 +730,12 @@ impl ZenithView {
                     &format!("{} · {}", ic.app, ic.subtitle),
                     Rect::new(av_r.right() + 10.0, pill.y + 27.0, pill.w - 134.0, 16.0),
                     10.5,
-                    Color::TEXT_SECONDARY.with_alpha(compact_a),
+                    t.text_secondary.with_alpha(t.text_secondary.a * compact_a),
                     FontKind::Body,
                     TextAlign::Left,
                 );
                 let focus_r = Rect::new(pill.right() - 78.0, pill.center_y() - 14.0, 62.0, 28.0);
-                gpu.fill_rounded_rect(focus_r, 14.0, Color::OK.with_alpha(0.88 * compact_a));
+                gpu.fill_rounded_rect(focus_r, 14.0, Color::OK.with_alpha(0.90 * compact_a));
                 gpu.draw_text("Ver", focus_r, 11.0, Color::GLASS_BASE.with_alpha(compact_a), FontKind::BodySemiBold, TextAlign::Center);
                 self.hit_map.push(focus_r, ZenithAction::CallFocus);
             } else if let Some(ref banner) = snap.live_banner {
@@ -646,14 +756,14 @@ impl ZenithView {
                     })
                     .is_some();
                 if !drawn {
-                    gpu.fill_rounded_rect(av_r, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * compact_a));
-                    draw_vector_icon(gpu, VectorIcon::Bell, av_r.inset(8.0), Color::TEXT_PRIMARY.with_alpha(compact_a));
+                    gpu.fill_rounded_rect(av_r, 10.0, t.surface_active.with_alpha(t.surface_active.a * compact_a));
+                    draw_vector_icon(gpu, VectorIcon::Bell, av_r.inset(8.0), t.text_primary.with_alpha(t.text_primary.a * compact_a));
                 }
                 gpu.draw_text(
                     &format!("{} · {}", n.title, n.app),
                     Rect::new(av_r.right() + 10.0, pill.y + 8.0, pill.w - 94.0, 19.0),
                     12.0,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::BodySemiBold,
                     TextAlign::Left,
                 );
@@ -661,12 +771,12 @@ impl ZenithView {
                     &n.body,
                     Rect::new(av_r.right() + 10.0, pill.y + 27.0, pill.w - 94.0, 16.0),
                     10.5,
-                    Color::TEXT_SECONDARY.with_alpha(compact_a),
+                    t.text_secondary.with_alpha(t.text_secondary.a * compact_a),
                     FontKind::Body,
                     TextAlign::Left,
                 );
                 let dis_r = Rect::new(pill.right() - 34.0, pill.center_y() - 12.0, 24.0, 24.0);
-                draw_vector_icon(gpu, VectorIcon::Close, dis_r.inset(5.0), Color::TEXT_MUTED.with_alpha(compact_a));
+                draw_vector_icon(gpu, VectorIcon::Close, dis_r.inset(5.0), t.text_muted.with_alpha(t.text_muted.a * compact_a));
                 self.hit_map.push(dis_r, ZenithAction::DismissBanner);
             } else if (snap.config.show_discord_call_hud && snap.discord_voice.channel_name.is_some())
                 || (snap.config.show_call_hud && snap.call_state.active)
@@ -696,7 +806,7 @@ impl ZenithView {
                     &label,
                     Rect::new(pill.x + 28.0, pill.y, pill.w - 170.0, pill.h),
                     12.0,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::BodyMedium,
                     TextAlign::Left,
                 );
@@ -706,13 +816,13 @@ impl ZenithView {
                     gpu,
                     if mic_muted { VectorIcon::MicOff } else { VectorIcon::Mic },
                     mic_r.inset(4.5),
-                    if mic_muted { Color::DANGER.with_alpha(compact_a) } else { Color::TEXT_PRIMARY.with_alpha(compact_a) },
+                    if mic_muted { Color::DANGER.with_alpha(compact_a) } else { t.text_primary.with_alpha(t.text_primary.a * compact_a) },
                 );
                 draw_vector_icon(
                     gpu,
                     if deafened { VectorIcon::HeadphoneOff } else { VectorIcon::Headphones },
                     deaf_r.inset(4.5),
-                    if deafened { Color::DANGER.with_alpha(compact_a) } else { Color::TEXT_PRIMARY.with_alpha(compact_a) },
+                    if deafened { Color::DANGER.with_alpha(compact_a) } else { t.text_primary.with_alpha(t.text_primary.a * compact_a) },
                 );
                 self.hit_map.push(mic_r, ZenithAction::CallToggleMic);
                 self.hit_map.push(deaf_r, ZenithAction::CallToggleDeafen);
@@ -721,7 +831,7 @@ impl ZenithView {
                     &compact_time,
                     Rect::new(pill.right() - 72.0, pill.y, 58.0, pill.h),
                     11.5,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::Mono,
                     TextAlign::Right,
                 );
@@ -743,14 +853,14 @@ impl ZenithView {
                     if finished {
                         Color::OK.with_alpha(compact_a)
                     } else {
-                        Color::TEXT_PRIMARY.with_alpha(compact_a)
+                        t.text_primary.with_alpha(t.text_primary.a * compact_a)
                     },
                     FontKind::Mono,
                     TextAlign::Left,
                 );
                 let bar = Rect::new(pill.x + 114.0, pill.center_y() - 1.5, pill.w - 208.0, 3.0);
                 if bar.w > 24.0 {
-                    gpu.fill_rounded_rect(bar, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.14 * compact_a));
+                    gpu.fill_rounded_rect(bar, 1.5, t.surface_active.with_alpha(t.surface_active.a * compact_a));
                     if t_frac > 0.005 {
                         gpu.fill_rounded_rect(
                             Rect::new(bar.x, bar.y, bar.w * t_frac, bar.h),
@@ -764,7 +874,7 @@ impl ZenithView {
                     &compact_time,
                     Rect::new(pill.right() - 78.0, pill.y, 64.0, pill.h),
                     12.0,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::Mono,
                     TextAlign::Right,
                 );
@@ -797,9 +907,9 @@ impl ZenithView {
                             Rect::new(eq_x + i as f32 * 5.0, pill.center_y() - amp * 0.5, 2.5, amp),
                             1.25,
                             if snap.media.is_playing {
-                                Color::TEXT_PRIMARY.with_alpha(0.9 * compact_a)
+                                t.text_primary.with_alpha(0.9 * compact_a)
                             } else {
-                                Color::TEXT_MUTED.with_alpha(compact_a)
+                                t.text_muted.with_alpha(t.text_muted.a * compact_a)
                             },
                         );
                     }
@@ -831,7 +941,7 @@ impl ZenithView {
                     &pill_text,
                     Rect::new(text_start_x, text_y, pill.right() - 94.0 - text_start_x, pill.h),
                     12.0,
-                    Color::TEXT_PRIMARY.with_alpha(text_alpha),
+                    t.text_primary.with_alpha(t.text_primary.a * text_alpha),
                     FontKind::BodyMedium,
                     TextAlign::Left,
                 );
@@ -840,7 +950,7 @@ impl ZenithView {
                     &compact_time,
                     Rect::new(pill.right() - 80.0, pill.y, 64.0, pill.h),
                     12.0,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::Mono,
                     TextAlign::Right,
                 );
@@ -849,7 +959,7 @@ impl ZenithView {
                     &compact_time,
                     Rect::new(pill.x + 16.0, pill.y, 76.0, pill.h),
                     12.5,
-                    Color::TEXT_PRIMARY.with_alpha(compact_a),
+                    t.text_primary.with_alpha(t.text_primary.a * compact_a),
                     FontKind::Mono,
                     TextAlign::Left,
                 );
@@ -866,7 +976,7 @@ impl ZenithView {
                     &chip,
                     Rect::new(pill.x + 108.0, pill.y, pill.w - 124.0, pill.h),
                     10.5,
-                    Color::TEXT_SECONDARY.with_alpha(compact_a),
+                    t.text_secondary.with_alpha(t.text_secondary.a * compact_a),
                     FontKind::Mono,
                     TextAlign::Right,
                 );
@@ -894,7 +1004,7 @@ impl ZenithView {
             TAB_BTN_SZ,
             TAB_BTN_SZ,
         );
-        gpu.fill_rounded_rect(active_pill, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.14 * a));
+        gpu.fill_rounded_rect(active_pill, 10.0, t.surface_pill.with_alpha(t.surface_pill.a * a));
 
         for (i, tab) in tabs.iter().enumerate() {
             let r = Rect::new(
@@ -906,11 +1016,11 @@ impl ZenithView {
             let active = self.tab == *tab;
             let hovered = self.hover == Some(ZenithAction::SelectTab(*tab));
             let col = if active {
-                Color::TEXT_PRIMARY.with_alpha(a)
+                t.text_primary.with_alpha(t.text_primary.a * a)
             } else if hovered {
-                Color::TEXT_SECONDARY.with_alpha((0.94 * a).min(1.0))
+                t.text_secondary.with_alpha((0.94 * a).min(1.0))
             } else {
-                Color::TEXT_MUTED.with_alpha(a)
+                t.text_muted.with_alpha(t.text_muted.a * a)
             };
             draw_vector_icon(gpu, tab.icon(), r.inset(7.5), col);
             self.hit_map.push(r, ZenithAction::SelectTab(*tab));
@@ -923,7 +1033,7 @@ impl ZenithView {
                 close_r.center_x(),
                 close_r.center_y(),
                 14.0,
-                Color::rgba(1.0, 1.0, 1.0, 0.12 * a),
+                t.surface_hover.with_alpha(t.surface_hover.a * a),
             );
         }
         draw_vector_icon(
@@ -931,9 +1041,9 @@ impl ZenithView {
             VectorIcon::Close,
             close_r.inset(6.0),
             if close_hovered {
-                Color::TEXT_PRIMARY.with_alpha(a)
+                t.text_primary.with_alpha(t.text_primary.a * a)
             } else {
-                Color::TEXT_MUTED.with_alpha(a)
+                t.text_muted.with_alpha(t.text_muted.a * a)
             },
         );
         self.hit_map.push(close_r, ZenithAction::ToggleExpand);
@@ -956,7 +1066,7 @@ impl ZenithView {
             ZenithTab::System => render_system_tab(self, gpu, snap, body, tab_a),
             ZenithTab::Notifications => render_notifications_tab(self, gpu, snap, body, tab_a),
             ZenithTab::Shelf => render_shelf_tab(self, gpu, snap, body, tab_a),
-            ZenithTab::Chat => render_chat_tab(self, gpu, snap, body, tab_a),
+            ZenithTab::Chat => render_chat_tab(self, gpu, snap, body, tab_a, cursor),
         }
 
         gpu.pop_clip();

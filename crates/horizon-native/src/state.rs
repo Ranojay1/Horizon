@@ -72,3 +72,13 @@ pub struct AppSnapshot {
     pub harbor_hide_mode: HideMode,
     pub harbor_overlapped: bool,
 }
+
+impl AppSnapshot {
+    pub fn resolve_is_light(&self) -> bool {
+        match self.config.theme_mode.as_str() {
+            "light" => true,
+            "dark" => false,
+            _ => self.accent.is_light_theme,
+        }
+    }
+}

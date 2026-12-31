@@ -42,6 +42,8 @@ pub struct HorizonConfig {
     pub show_zenith: bool,
     pub show_harbor: bool,
     pub glass_opacity: f32,
+    pub theme_mode: String,
+    pub real_backdrop_blur: bool,
     pub album_tint: f32,
     pub spring_preset: String,
     pub pill_size_mode: String,
@@ -82,6 +84,8 @@ impl Default for HorizonConfig {
             show_zenith: true,
             show_harbor: true,
             glass_opacity: 0.80,
+            theme_mode: "auto".to_string(),
+            real_backdrop_blur: true,
             album_tint: 0.16,
             spring_preset: "gelatina".to_string(),
             pill_size_mode: "auto".to_string(),
@@ -181,6 +185,8 @@ mod tests {
         assert!(!back.quick_kill_enabled);
         assert!(back.hud_lyrics);
         assert!((back.glass_opacity - 0.80).abs() < f32::EPSILON);
+        assert_eq!(back.theme_mode, "auto");
+        assert!(back.real_backdrop_blur);
     }
 
     #[test]
@@ -189,6 +195,8 @@ mod tests {
         let back: HorizonConfig = serde_json::from_str(legacy).expect("deserialize legacy");
         assert!(!back.hide_native_taskbar);
         assert_eq!(back.spring_preset, "suave");
+        assert_eq!(back.theme_mode, "auto");
+        assert!(back.real_backdrop_blur);
         assert!(back.enabled_widgets.clock);
         assert!(back.show_phone_link);
         assert_eq!(back.icon_size, "estandar");

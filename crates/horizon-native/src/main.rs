@@ -336,11 +336,11 @@ fn run_windows_app() -> Result<(), String> {
             }
 
             if do_audio || do_sm || do_power || do_bt {
-                let (audio_opt, stats_media_opt, power_opt, bt_opt) =
+                let (audio_opt, stats_media_opt, power_accent_opt, bt_opt) =
                     tokio::task::spawn_blocking(move || {
                         let a = do_audio.then(get_audio_state);
                         let sm = do_sm.then(|| (get_system_stats(), get_media_state()));
-                        let p = do_power.then(get_power_status);
+                        let p = do_power.then(|| (get_power_status(), get_windows_accent()));
                         let b = do_bt.then(get_bluetooth_devices);
                         (a, sm, p, b)
                     })
@@ -391,12 +391,17 @@ fn run_windows_app() -> Result<(), String> {
                             z_gen_sys.fetch_add(1, Ordering::Release);
                         }
                     }
-                    if let Some(power) = power_opt
-                        && guard.power != power
-                    {
-                        guard.power = power;
-                        z_gen_sys.fetch_add(1, Ordering::Release);
-                        h_gen_sys.fetch_add(1, Ordering::Release);
+                    if let Some((power, accent)) = power_accent_opt {
+                        if guard.power != power {
+                            guard.power = power;
+                            z_gen_sys.fetch_add(1, Ordering::Release);
+                            h_gen_sys.fetch_add(1, Ordering::Release);
+                        }
+                        if guard.accent != accent {
+                            guard.accent = accent;
+                            z_gen_sys.fetch_add(1, Ordering::Release);
+                            h_gen_sys.fetch_add(1, Ordering::Release);
+                        }
                     }
                     if let Some(bt) = bt_opt
                         && *guard.bluetooth != bt
@@ -1356,6 +1361,7 @@ fn run_windows_app() -> Result<(), String> {
                                             if harbor_view.panel == HarborPanel::Audio {
                                                 HarborPanel::None
                                             } else {
+                                                harbor_view.set_panel_origin(HarborPanel::Audio);
                                                 audio_refresh_notify.notify_one();
                                                 HarborPanel::Audio
                                             };
@@ -1366,6 +1372,7 @@ fn run_windows_app() -> Result<(), String> {
                                             if harbor_view.panel == HarborPanel::PhoneLink {
                                                 HarborPanel::None
                                             } else {
+                                                harbor_view.set_panel_origin(HarborPanel::PhoneLink);
                                                 HarborPanel::PhoneLink
                                             };
                                         harbor_win.set_activatable(false);
@@ -1440,6 +1447,7 @@ fn run_windows_app() -> Result<(), String> {
                                         });
                                     }
                                     HarborAction::DockLaunch { path } => {
+                                        harbor_view.trigger_launch_bounce(&path);
                                         harbor_view.close_panel();
                                         if let Ok(mut g) = shared_snap.lock() {
                                             record_launch_frecency(&mut g.config, &path);
@@ -1527,6 +1535,20 @@ fn run_windows_app() -> Result<(), String> {
                                                 harbor_view.settings_tab = t;
                                                 harbor_view.settings_scroll = 0.0;
                                                 harbor_view.active_settings_field = None;
+                                            }
+                                            SettingsAction::SetThemeMode(mode) => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.theme_mode = mode.clone();
+                                                    let _ = save_config(&g.config);
+                                                    snap.config.theme_mode = mode;
+                                                }
+                                            }
+                                            SettingsAction::ToggleRealBlur => {
+                                                if let Ok(mut g) = shared_snap.lock() {
+                                                    g.config.real_backdrop_blur = !g.config.real_backdrop_blur;
+                                                    let _ = save_config(&g.config);
+                                                    snap.config.real_backdrop_blur = g.config.real_backdrop_blur;
+                                                }
                                             }
                                             SettingsAction::ToggleAutostart => {
                                                 let next = !snap.autostart_enabled;
@@ -2041,6 +2063,8 @@ fn run_windows_app() -> Result<(), String> {
         let z_was_hidden = zenith_view.is_fully_hidden();
         let h_was_hidden = harbor_view.is_fully_hidden();
         let tooltip_ready = harbor_view.tooltip_pending_ready();
+        let z_sb_fade = zenith_view.scrollbar_needs_fade();
+        let h_sb_fade = harbor_view.scrollbar_needs_fade();
 
         zenith_view.tick(dt, &snap, z_cursor);
         harbor_view.tick(dt, &snap, h_cursor);
@@ -2083,6 +2107,7 @@ fn run_windows_app() -> Result<(), String> {
             || z_had_event
             || cur_z_gen != last_z_gen
             || z_anim
+            || z_sb_fade
             || z_cursor_relevant
             || (z_was_hidden != z_now_hidden)
             || (!z_now_hidden && time_changed);
@@ -2090,6 +2115,7 @@ fn run_windows_app() -> Result<(), String> {
             || h_had_event
             || cur_h_gen != last_h_gen
             || h_anim
+            || h_sb_fade
             || h_cursor_relevant
             || (h_was_hidden != h_now_hidden)
             || tooltip_ready;
@@ -2247,7 +2273,7 @@ fn run_windows_app() -> Result<(), String> {
 
         if zenith_dirty && snap.config.show_zenith {
             zenith_gpu.begin_draw();
-            zenith_view.render(&mut zenith_gpu, &snap);
+            zenith_view.render(&mut zenith_gpu, &snap, z_cursor);
             let _ = zenith_gpu.end_draw();
             last_z_gen = cur_z_gen;
             last_second_shown = cur_sec;

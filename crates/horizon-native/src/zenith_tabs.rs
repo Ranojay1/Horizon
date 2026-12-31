@@ -7,7 +7,7 @@ use horizon_core::system_stats::weather_description_es;
 use horizon_core::timers::{TimerMode, TimerStatus, format_hms, format_stopwatch_ms};
 use horizon_ui::color::Color;
 use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
-use horizon_ui::geom::Rect;
+use horizon_ui::geom::{Point, Rect};
 use horizon_ui::icons_vec::{VectorIcon, draw_vector_icon};
 
 fn weather_icon(code: u32) -> VectorIcon {
@@ -39,6 +39,7 @@ pub fn render_clock_tab(
     hhmm: &str,
     sec_str: &str,
 ) {
+    let t = gpu.theme();
     let now = Local::now();
 
     // Left column: Apple HIG display clock + Spanish date
@@ -46,7 +47,7 @@ pub fn render_clock_tab(
         hhmm,
         Rect::new(body.x, body.y - 2.0, 148.0, 50.0),
         40.0,
-        Color::TEXT_PRIMARY.with_alpha(a),
+        t.text_primary.with_alpha(t.text_primary.a * a),
         FontKind::DisplaySemiBold,
         TextAlign::Left,
     );
@@ -55,7 +56,7 @@ pub fn render_clock_tab(
             sec_str,
             Rect::new(body.x + 124.0, body.y + 13.0, 52.0, 28.0),
             16.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Mono,
             TextAlign::Left,
         );
@@ -88,7 +89,7 @@ pub fn render_clock_tab(
         &format!("{} {} de {}", day_name, now.day(), month_name),
         Rect::new(body.x, body.y + 46.0, 228.0, 20.0),
         12.5,
-        Color::TEXT_SECONDARY.with_alpha(a),
+        t.text_secondary.with_alpha(t.text_secondary.a * a),
         FontKind::Body,
         TextAlign::Left,
     );
@@ -104,13 +105,13 @@ pub fn render_clock_tab(
             gpu,
             weather_icon(wdata.weather_code),
             Rect::new(wx_x, body.y + 8.0, 22.0, 22.0),
-            Color::TEXT_SECONDARY.with_alpha(a),
+            t.text_secondary.with_alpha(t.text_secondary.a * a),
         );
         gpu.draw_text(
             &format!("{:.0}°", wdata.temp_c),
             Rect::new(wx_x + 28.0, body.y, 76.0, 38.0),
             28.0,
-            Color::TEXT_PRIMARY.with_alpha(a),
+            t.text_primary.with_alpha(t.text_primary.a * a),
             FontKind::DisplaySemiBold,
             TextAlign::Left,
         );
@@ -118,7 +119,7 @@ pub fn render_clock_tab(
             &wdata.city,
             Rect::new(wx_x, body.y + 36.0, wx_w, 16.0),
             11.5,
-            Color::TEXT_PRIMARY.with_alpha(0.86 * a),
+            t.text_primary.with_alpha(0.86 * a),
             FontKind::BodyMedium,
             TextAlign::Left,
         );
@@ -126,7 +127,7 @@ pub fn render_clock_tab(
             weather_description_es(wdata.weather_code),
             Rect::new(wx_x, body.y + 51.0, wx_w, 15.0),
             10.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Left,
         );
@@ -135,7 +136,7 @@ pub fn render_clock_tab(
             "Clima no disponible",
             Rect::new(wx_x, body.y + 20.0, wx_w, 22.0),
             11.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Left,
         );
@@ -149,13 +150,13 @@ pub fn render_clock_tab(
         gpu,
         VectorIcon::Calendar,
         Rect::new(body.x, agenda_top + 11.0, 14.0, 14.0),
-        Color::TEXT_MUTED.with_alpha(a),
+        t.text_muted.with_alpha(t.text_muted.a * a),
     );
     gpu.draw_text(
         "Próximos eventos",
         Rect::new(body.x + 20.0, agenda_top + 9.0, 180.0, 18.0),
         11.0,
-        Color::TEXT_MUTED.with_alpha(a),
+        t.text_muted.with_alpha(t.text_muted.a * a),
         FontKind::BodyMedium,
         TextAlign::Left,
     );
@@ -172,7 +173,7 @@ pub fn render_clock_tab(
             msg,
             Rect::new(body.x, ey + 18.0, body.w, 24.0),
             11.5,
-            Color::TEXT_MUTED.with_alpha(0.85 * a),
+            t.text_muted.with_alpha(0.85 * a),
             FontKind::Body,
             TextAlign::Center,
         );
@@ -210,7 +211,7 @@ pub fn render_clock_tab(
                 &ev.title,
                 Rect::new(body.x + 16.0, ey, body.w - 138.0, 22.0),
                 12.0,
-                Color::TEXT_PRIMARY.with_alpha(0.92 * a),
+                t.text_primary.with_alpha(0.92 * a),
                 FontKind::BodyMedium,
                 TextAlign::Left,
             );
@@ -218,7 +219,7 @@ pub fn render_clock_tab(
                 &time_label,
                 Rect::new(body.right() - 118.0, ey, 118.0, 22.0),
                 10.5,
-                Color::TEXT_MUTED.with_alpha(a),
+                t.text_muted.with_alpha(t.text_muted.a * a),
                 FontKind::Mono,
                 TextAlign::Right,
             );
@@ -234,18 +235,19 @@ pub fn render_music_tab(
     body: Rect,
     a: f32,
 ) {
+    let t = gpu.theme();
     if !snap.media.has_session {
         draw_vector_icon(
             gpu,
             VectorIcon::Music,
             Rect::new(body.center_x() - 14.0, body.center_y() - 28.0, 28.0, 28.0),
-            Color::TEXT_MUTED.with_alpha(0.65 * a),
+            t.text_muted.with_alpha(0.65 * a),
         );
         gpu.draw_text(
             "Nada en reproducción",
             Rect::new(body.x, body.center_y() + 8.0, body.w, 22.0),
             12.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Center,
         );
@@ -265,12 +267,12 @@ pub fn render_music_tab(
         })
         .is_some();
     if !art_drawn {
-        gpu.fill_rounded_rect(art_rect, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
+        gpu.fill_rounded_rect(art_rect, 11.0, t.surface_hover.with_alpha(t.surface_hover.a * a));
         draw_vector_icon(
             gpu,
             VectorIcon::Music,
             art_rect.inset(20.0),
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
         );
     }
 
@@ -280,7 +282,7 @@ pub fn render_music_tab(
         &snap.media.title,
         Rect::new(info_x, body.y + 2.0, info_w, 24.0),
         16.5,
-        Color::TEXT_PRIMARY.with_alpha(a),
+        t.text_primary.with_alpha(t.text_primary.a * a),
         FontKind::DisplaySemiBold,
         TextAlign::Left,
     );
@@ -293,7 +295,7 @@ pub fn render_music_tab(
         &sub,
         Rect::new(info_x, body.y + 26.0, info_w, 18.0),
         11.5,
-        Color::TEXT_SECONDARY.with_alpha(a),
+        t.text_secondary.with_alpha(t.text_secondary.a * a),
         FontKind::Body,
         TextAlign::Left,
     );
@@ -332,17 +334,17 @@ pub fn render_music_tab(
             1.0
         };
         let bg = if is_main {
-            Color::TEXT_PRIMARY.with_alpha(if hovered { a } else { 0.92 * a })
+            t.text_primary.with_alpha(if hovered { a } else { 0.92 * a })
         } else if hovered {
-            Color::rgba(1.0, 1.0, 1.0, 0.14 * a)
+            t.surface_active.with_alpha(t.surface_active.a * a)
         } else {
-            Color::rgba(1.0, 1.0, 1.0, 0.05 * a)
+            t.surface_subtle.with_alpha(t.surface_subtle.a * a)
         };
         gpu.fill_circle(r.center_x(), r.center_y(), r.w * 0.5 * sc, bg);
         let fg = if is_main {
-            Color::GLASS_BASE.with_alpha(a)
+            t.on_primary_btn.with_alpha(a)
         } else {
-            Color::TEXT_PRIMARY.with_alpha(if hovered { a } else { 0.80 * a })
+            t.text_primary.with_alpha(if hovered { a } else { 0.80 * a })
         };
         draw_vector_icon(gpu, icon, r.inset(if is_main { 8.0 } else { 6.5 }), fg);
         view.hit_map.push(r, act);
@@ -357,16 +359,25 @@ pub fn render_music_tab(
     };
     let scrub_hit = Rect::new(body.x, scrub_y - 6.0, body.w, 16.0);
     let track = Rect::new(body.x, scrub_y, body.w, 3.5);
-    gpu.fill_rounded_rect(track, 1.75, Color::rgba(1.0, 1.0, 1.0, 0.13 * a));
+    gpu.fill_rounded_rect(track, 1.75, t.surface_active.with_alpha(t.surface_active.a * a));
     let fill_w = track.w * frac.clamp(0.0, 1.0);
     if fill_w > 1.0 {
         let col = snap
             .media
             .accent_rgb
             .map(|rgb| Color::from_rgb_f32(rgb, 0.96 * a))
-            .unwrap_or_else(|| Color::TEXT_PRIMARY.with_alpha(0.92 * a));
+            .unwrap_or_else(|| t.text_primary.with_alpha(0.92 * a));
         gpu.fill_rounded_rect(Rect::new(track.x, track.y, fill_w, track.h), 1.75, col);
-        gpu.fill_circle(track.x + fill_w, track.center_y(), 4.5, Color::TEXT_PRIMARY.with_alpha(a));
+        gpu.fill_circle(
+            track.x + fill_w,
+            track.center_y(),
+            if view.dragging_scrubber { 6.0 } else { 4.5 },
+            if t.light_t > 0.5 {
+                Color::WHITE.with_alpha(a)
+            } else {
+                t.text_primary.with_alpha(a)
+            },
+        );
     }
     view.last_scrubber_rect = Some(scrub_hit);
     view.hit_map.push(scrub_hit, ZenithAction::MediaSeek);
@@ -375,7 +386,7 @@ pub fn render_music_tab(
         &fmt_time(snap.media.position_secs),
         Rect::new(body.x, scrub_y + 7.0, 56.0, 14.0),
         10.0,
-        Color::TEXT_MUTED.with_alpha(a),
+        t.text_muted.with_alpha(t.text_muted.a * a),
         FontKind::Mono,
         TextAlign::Left,
     );
@@ -383,7 +394,7 @@ pub fn render_music_tab(
         &fmt_time(snap.media.duration_secs),
         Rect::new(body.right() - 56.0, scrub_y + 7.0, 56.0, 14.0),
         10.0,
-        Color::TEXT_MUTED.with_alpha(a),
+        t.text_muted.with_alpha(t.text_muted.a * a),
         FontKind::Mono,
         TextAlign::Right,
     );
@@ -431,7 +442,7 @@ pub fn render_music_tab(
                 &line.text,
                 r,
                 font_size,
-                Color::TEXT_PRIMARY.with_alpha(alpha_mult * a),
+                t.text_primary.with_alpha(alpha_mult * a),
                 if dist < 0.45 {
                     FontKind::BodySemiBold
                 } else {
@@ -450,7 +461,7 @@ pub fn render_music_tab(
                 line,
                 r,
                 11.0,
-                Color::TEXT_SECONDARY.with_alpha(0.75 * a),
+                t.text_secondary.with_alpha(0.75 * a),
                 FontKind::Body,
                 TextAlign::Center,
             );
@@ -460,7 +471,7 @@ pub fn render_music_tab(
             "Letras sincronizadas no disponibles para esta pista",
             lyr_area,
             11.0,
-            Color::TEXT_MUTED.with_alpha(0.8 * a),
+            t.text_muted.with_alpha(0.8 * a),
             FontKind::Body,
             TextAlign::Center,
         );
@@ -474,31 +485,35 @@ pub fn render_timers_tab(
     body: Rect,
     a: f32,
 ) {
+    let th = gpu.theme();
     let t = &snap.timer;
     let sw_mode = t.mode == TimerMode::Stopwatch;
 
-    // Segmented mode toggle: Cuenta atrás | Cronómetro
+    // Gliding segmented mode toggle: Cuenta atrás | Cronómetro (open-ui ref 1188853640)
     let seg_w = 216.0;
     let seg_h = 26.0;
     let seg_x = body.center_x() - seg_w * 0.5;
     let seg_rect = Rect::new(seg_x, body.y, seg_w, seg_h);
-    gpu.fill_rounded_rect(seg_rect, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.06 * a));
+    gpu.fill_rounded_rect(seg_rect, 13.0, th.surface_subtle.with_alpha(th.surface_subtle.a * 1.4 * a));
 
-    let left_seg = Rect::new(seg_x + 2.0, body.y + 2.0, seg_w * 0.5 - 2.0, seg_h - 4.0);
-    let right_seg = Rect::new(seg_x + seg_w * 0.5, body.y + 2.0, seg_w * 0.5 - 2.0, seg_h - 4.0);
+    let half_w = seg_w * 0.5 - 2.0;
+    let slide = view.timer_mode_x.value.clamp(0.0, 1.0);
+    let pill_x = seg_x + 2.0 + slide * (half_w);
     gpu.fill_rounded_rect(
-        if sw_mode { right_seg } else { left_seg },
+        Rect::new(pill_x, body.y + 2.0, half_w, seg_h - 4.0),
         11.0,
-        Color::rgba(1.0, 1.0, 1.0, 0.16 * a),
+        th.surface_pill.with_alpha(th.surface_pill.a * a),
     );
+    let left_seg = Rect::new(seg_x + 2.0, body.y + 2.0, half_w, seg_h - 4.0);
+    let right_seg = Rect::new(seg_x + seg_w * 0.5, body.y + 2.0, half_w, seg_h - 4.0);
     gpu.draw_text(
         "Cuenta atrás",
         left_seg,
         11.0,
         if !sw_mode {
-            Color::TEXT_PRIMARY.with_alpha(a)
+            th.text_primary.with_alpha(th.text_primary.a * a)
         } else {
-            Color::TEXT_MUTED.with_alpha(a)
+            th.text_muted.with_alpha(th.text_muted.a * a)
         },
         FontKind::BodyMedium,
         TextAlign::Center,
@@ -508,9 +523,9 @@ pub fn render_timers_tab(
         right_seg,
         11.0,
         if sw_mode {
-            Color::TEXT_PRIMARY.with_alpha(a)
+            th.text_primary.with_alpha(th.text_primary.a * a)
         } else {
-            Color::TEXT_MUTED.with_alpha(a)
+            th.text_muted.with_alpha(th.text_muted.a * a)
         },
         FontKind::BodyMedium,
         TextAlign::Center,
@@ -538,7 +553,7 @@ pub fn render_timers_tab(
         {
             let cx = start_x + i as f32 * (col_w + col_gap);
             let card = Rect::new(cx, digits_y, col_w, 66.0);
-            gpu.fill_rounded_rect(card, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.05 * a));
+            gpu.fill_rounded_rect(card, 12.0, th.surface_subtle.with_alpha(th.surface_subtle.a * a));
             gpu.draw_text(
                 &format!("{:02}", val),
                 Rect::new(cx, digits_y + 6.0, col_w, 40.0),
@@ -546,7 +561,7 @@ pub fn render_timers_tab(
                 if t.status == TimerStatus::Finished {
                     Color::OK.with_alpha(a)
                 } else {
-                    Color::TEXT_PRIMARY.with_alpha(a)
+                    th.text_primary.with_alpha(th.text_primary.a * a)
                 },
                 FontKind::DisplaySemiBold,
                 TextAlign::Center,
@@ -555,7 +570,7 @@ pub fn render_timers_tab(
                 lbl,
                 Rect::new(cx, digits_y + 46.0, col_w, 14.0),
                 9.5,
-                Color::TEXT_MUTED.with_alpha(a),
+                th.text_muted.with_alpha(th.text_muted.a * a),
                 FontKind::Mono,
                 TextAlign::Center,
             );
@@ -563,8 +578,8 @@ pub fn render_timers_tab(
             if editable {
                 let plus_r = Rect::new(cx + col_w - 20.0, digits_y + 4.0, 16.0, 16.0);
                 let minus_r = Rect::new(cx + 4.0, digits_y + 4.0, 16.0, 16.0);
-                draw_vector_icon(gpu, VectorIcon::Plus, plus_r.inset(3.0), Color::TEXT_MUTED.with_alpha(a));
-                draw_vector_icon(gpu, VectorIcon::Minus, minus_r.inset(3.0), Color::TEXT_MUTED.with_alpha(a));
+                draw_vector_icon(gpu, VectorIcon::Plus, plus_r.inset(3.0), th.text_muted.with_alpha(th.text_muted.a * a));
+                draw_vector_icon(gpu, VectorIcon::Minus, minus_r.inset(3.0), th.text_muted.with_alpha(th.text_muted.a * a));
                 view.hit_map.push(plus_r, ZenithAction::TimerAdjust(unit, 1));
                 view.hit_map.push(minus_r, ZenithAction::TimerAdjust(unit, -1));
             }
@@ -572,7 +587,7 @@ pub fn render_timers_tab(
 
         // Progress bar
         let bar = Rect::new(body.x + 28.0, digits_y + 78.0, body.w - 56.0, 3.0);
-        gpu.fill_rounded_rect(bar, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.10 * a));
+        gpu.fill_rounded_rect(bar, 1.5, th.surface_active.with_alpha(th.surface_active.a * a));
         let p = t.progress_fraction();
         if p > 0.005 {
             gpu.fill_rounded_rect(
@@ -595,13 +610,17 @@ pub fn render_timers_tab(
             gpu.fill_rounded_rect(
                 pr,
                 12.0,
-                Color::rgba(1.0, 1.0, 1.0, if hovered { 0.16 * a } else { 0.07 * a }),
+                if hovered {
+                    th.surface_active.with_alpha(th.surface_active.a * a)
+                } else {
+                    th.surface_hover.with_alpha(th.surface_hover.a * a)
+                },
             );
             gpu.draw_text(
                 &preset.label,
                 pr,
                 11.0,
-                Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+                th.text_primary.with_alpha(0.9 * a),
                 FontKind::Mono,
                 TextAlign::Center,
             );
@@ -612,7 +631,7 @@ pub fn render_timers_tab(
         // Primary controls: Reset | Play/Pause
         let ctrl_y = body.bottom() - 40.0;
         let play_r = Rect::new(body.center_x() - 22.0, ctrl_y, 44.0, 40.0);
-        gpu.fill_rounded_rect(play_r, 20.0, Color::TEXT_PRIMARY.with_alpha(0.94 * a));
+        gpu.fill_rounded_rect(play_r, 20.0, th.text_primary.with_alpha(0.94 * a));
         draw_vector_icon(
             gpu,
             if t.status == TimerStatus::Running {
@@ -621,7 +640,7 @@ pub fn render_timers_tab(
                 VectorIcon::Play
             },
             play_r.inset(11.0),
-            Color::GLASS_BASE.with_alpha(a),
+            th.on_primary_btn.with_alpha(a),
         );
         view.hit_map.push(play_r, ZenithAction::TimerToggle);
 
@@ -630,13 +649,13 @@ pub fn render_timers_tab(
             reset_r.center_x(),
             reset_r.center_y(),
             16.0,
-            Color::rgba(1.0, 1.0, 1.0, 0.08 * a),
+            th.surface_hover.with_alpha(th.surface_hover.a * a),
         );
         draw_vector_icon(
             gpu,
             VectorIcon::RotateCcw,
             reset_r.inset(8.0),
-            Color::TEXT_SECONDARY.with_alpha(a),
+            th.text_secondary.with_alpha(th.text_secondary.a * a),
         );
         view.hit_map.push(reset_r, ZenithAction::TimerReset);
 
@@ -656,14 +675,14 @@ pub fn render_timers_tab(
             &format_stopwatch_ms(t.stopwatch.elapsed_ms),
             Rect::new(body.x, body.y + 42.0, body.w, 48.0),
             36.0,
-            Color::TEXT_PRIMARY.with_alpha(a),
+            th.text_primary.with_alpha(th.text_primary.a * a),
             FontKind::DisplaySemiBold,
             TextAlign::Center,
         );
 
         let ctrl_y = body.y + 98.0;
         let toggle_r = Rect::new(body.center_x() - 22.0, ctrl_y, 44.0, 36.0);
-        gpu.fill_rounded_rect(toggle_r, 18.0, Color::TEXT_PRIMARY.with_alpha(0.94 * a));
+        gpu.fill_rounded_rect(toggle_r, 18.0, th.text_primary.with_alpha(0.94 * a));
         draw_vector_icon(
             gpu,
             if t.stopwatch.running {
@@ -672,7 +691,7 @@ pub fn render_timers_tab(
                 VectorIcon::Play
             },
             toggle_r.inset(9.5),
-            Color::GLASS_BASE.with_alpha(a),
+            th.on_primary_btn.with_alpha(a),
         );
         view.hit_map.push(toggle_r, ZenithAction::StopwatchToggle);
 
@@ -681,9 +700,9 @@ pub fn render_timers_tab(
             lap_r.center_x(),
             lap_r.center_y(),
             16.0,
-            Color::rgba(1.0, 1.0, 1.0, 0.08 * a),
+            th.surface_hover.with_alpha(th.surface_hover.a * a),
         );
-        draw_vector_icon(gpu, VectorIcon::Flag, lap_r.inset(8.0), Color::TEXT_SECONDARY.with_alpha(a));
+        draw_vector_icon(gpu, VectorIcon::Flag, lap_r.inset(8.0), th.text_secondary.with_alpha(th.text_secondary.a * a));
         view.hit_map.push(lap_r, ZenithAction::StopwatchLap);
 
         let reset_r = Rect::new(body.center_x() + 36.0, ctrl_y + 2.0, 32.0, 32.0);
@@ -691,13 +710,13 @@ pub fn render_timers_tab(
             reset_r.center_x(),
             reset_r.center_y(),
             16.0,
-            Color::rgba(1.0, 1.0, 1.0, 0.08 * a),
+            th.surface_hover.with_alpha(th.surface_hover.a * a),
         );
         draw_vector_icon(
             gpu,
             VectorIcon::RotateCcw,
             reset_r.inset(8.0),
-            Color::TEXT_SECONDARY.with_alpha(a),
+            th.text_secondary.with_alpha(th.text_secondary.a * a),
         );
         view.hit_map.push(reset_r, ZenithAction::StopwatchReset);
 
@@ -712,7 +731,7 @@ pub fn render_timers_tab(
                 &format!("Vuelta {}", total_laps - i),
                 Rect::new(body.x + 36.0, ly, 120.0, 18.0),
                 11.0,
-                Color::TEXT_MUTED.with_alpha(a),
+                th.text_muted.with_alpha(th.text_muted.a * a),
                 FontKind::Body,
                 TextAlign::Left,
             );
@@ -720,7 +739,7 @@ pub fn render_timers_tab(
                 &format_stopwatch_ms(*lap_ms),
                 Rect::new(body.right() - 160.0, ly, 124.0, 18.0),
                 11.0,
-                Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+                th.text_primary.with_alpha(0.9 * a),
                 FontKind::Mono,
                 TextAlign::Right,
             );
@@ -736,19 +755,20 @@ pub fn render_system_tab(
     body: Rect,
     a: f32,
 ) {
+    let t = gpu.theme();
     // Detailed weather header
     if let Some(ref wdata) = snap.weather {
         draw_vector_icon(
             gpu,
             weather_icon(wdata.weather_code),
             Rect::new(body.x, body.y + 6.0, 26.0, 26.0),
-            Color::TEXT_PRIMARY.with_alpha(a),
+            t.text_primary.with_alpha(t.text_primary.a * a),
         );
         gpu.draw_text(
             &format!("{:.0}°C", wdata.temp_c),
             Rect::new(body.x + 34.0, body.y, 92.0, 36.0),
             26.0,
-            Color::TEXT_PRIMARY.with_alpha(a),
+            t.text_primary.with_alpha(t.text_primary.a * a),
             FontKind::DisplaySemiBold,
             TextAlign::Left,
         );
@@ -756,7 +776,7 @@ pub fn render_system_tab(
             &format!("{} · {}", wdata.city, weather_description_es(wdata.weather_code)),
             Rect::new(body.x + 122.0, body.y + 2.0, body.w - 122.0, 18.0),
             12.0,
-            Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+            t.text_primary.with_alpha(0.9 * a),
             FontKind::BodyMedium,
             TextAlign::Right,
         );
@@ -767,7 +787,7 @@ pub fn render_system_tab(
             ),
             Rect::new(body.x + 122.0, body.y + 20.0, body.w - 122.0, 16.0),
             10.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Mono,
             TextAlign::Right,
         );
@@ -776,7 +796,7 @@ pub fn render_system_tab(
             "Previsión meteorológica no cargada",
             Rect::new(body.x, body.y + 8.0, body.w, 22.0),
             12.0,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Left,
         );
@@ -806,25 +826,25 @@ pub fn render_system_tab(
             label,
             Rect::new(body.x, row_y, 40.0, 18.0),
             11.0,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Mono,
             TextAlign::Left,
         );
         let track = Rect::new(body.x + 48.0, row_y + 7.5, body.w - 160.0, 3.5);
-        gpu.fill_rounded_rect(track, 1.75, Color::rgba(1.0, 1.0, 1.0, 0.11 * a));
+        gpu.fill_rounded_rect(track, 1.75, t.surface_active.with_alpha(t.surface_active.a * a));
         let fill_w = track.w * (*pct_f / 100.0).clamp(0.0, 1.0);
         if fill_w > 1.0 {
             gpu.fill_rounded_rect(
                 Rect::new(track.x, track.y, fill_w, track.h),
                 1.75,
-                Color::TEXT_PRIMARY.with_alpha(0.86 * a),
+                t.text_primary.with_alpha(0.86 * a),
             );
         }
         gpu.draw_text(
             detail,
             Rect::new(body.right() - 104.0, row_y, 104.0, 18.0),
             11.0,
-            Color::TEXT_SECONDARY.with_alpha(a),
+            t.text_secondary.with_alpha(t.text_secondary.a * a),
             FontKind::Mono,
             TextAlign::Right,
         );
@@ -843,7 +863,7 @@ pub fn render_system_tab(
                 charging: snap.power.charging,
             },
             Rect::new(body.x, dy, 18.0, 18.0),
-            Color::TEXT_SECONDARY.with_alpha(a),
+            t.text_secondary.with_alpha(t.text_secondary.a * a),
         );
         let bat_txt = if snap.power.charging {
             format!("Batería PC · {}% · Cargando", snap.power.percent)
@@ -854,7 +874,7 @@ pub fn render_system_tab(
             &bat_txt,
             Rect::new(body.x + 24.0, dy, 260.0, 18.0),
             11.0,
-            Color::TEXT_SECONDARY.with_alpha(a),
+            t.text_secondary.with_alpha(t.text_secondary.a * a),
             FontKind::Mono,
             TextAlign::Left,
         );
@@ -866,13 +886,13 @@ pub fn render_system_tab(
             gpu,
             VectorIcon::Bluetooth,
             Rect::new(body.x, dy + 1.0, 14.0, 14.0),
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
         );
         gpu.draw_text(
             "Periféricos Bluetooth",
             Rect::new(body.x + 20.0, dy - 1.0, 180.0, 18.0),
             10.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::BodyMedium,
             TextAlign::Left,
         );
@@ -883,7 +903,7 @@ pub fn render_system_tab(
                 "Sin dispositivos Bluetooth con batería detectados",
                 Rect::new(body.x, dy, body.w, 20.0),
                 11.0,
-                Color::TEXT_MUTED.with_alpha(0.78 * a),
+                t.text_muted.with_alpha(0.78 * a),
                 FontKind::Body,
                 TextAlign::Left,
             );
@@ -896,13 +916,13 @@ pub fn render_system_tab(
                     gpu,
                     bt_icon(&dev.kind),
                     Rect::new(body.x + 2.0, dy + 3.0, 15.0, 15.0),
-                    Color::TEXT_SECONDARY.with_alpha(a),
+                    t.text_secondary.with_alpha(t.text_secondary.a * a),
                 );
                 gpu.draw_text(
                     &dev.name,
                     Rect::new(body.x + 24.0, dy, body.w - 92.0, 20.0),
                     11.5,
-                    Color::TEXT_PRIMARY.with_alpha(0.9 * a),
+                    t.text_primary.with_alpha(0.9 * a),
                     FontKind::Body,
                     TextAlign::Left,
                 );
@@ -914,7 +934,7 @@ pub fn render_system_tab(
                         if pct <= 20 {
                             Color::DANGER.with_alpha(a)
                         } else {
-                            Color::TEXT_SECONDARY.with_alpha(a)
+                            t.text_secondary.with_alpha(t.text_secondary.a * a)
                         },
                         FontKind::Mono,
                         TextAlign::Right,
@@ -942,6 +962,7 @@ pub fn render_notifications_tab(
     body: Rect,
     a: f32,
 ) {
+    let t = gpu.theme();
     // Top bar: DND toggle + unread count + refresh
     let dnd = snap.config.dnd_enabled;
     let dnd_r = Rect::new(body.x, body.y, 132.0, 26.0);
@@ -951,7 +972,7 @@ pub fn render_notifications_tab(
         if dnd {
             Color::WARN.with_alpha(0.22 * a)
         } else {
-            Color::rgba(1.0, 1.0, 1.0, 0.07 * a)
+            t.surface_hover.with_alpha(t.surface_hover.a * a)
         },
     );
     draw_vector_icon(
@@ -961,7 +982,7 @@ pub fn render_notifications_tab(
         if dnd {
             Color::WARN.with_alpha(a)
         } else {
-            Color::TEXT_SECONDARY.with_alpha(a)
+            t.text_secondary.with_alpha(t.text_secondary.a * a)
         },
     );
     gpu.draw_text(
@@ -971,7 +992,7 @@ pub fn render_notifications_tab(
         if dnd {
             Color::WARN.with_alpha(a)
         } else {
-            Color::TEXT_PRIMARY.with_alpha(0.9 * a)
+            t.text_primary.with_alpha(0.9 * a)
         },
         FontKind::BodyMedium,
         TextAlign::Left,
@@ -989,7 +1010,7 @@ pub fn render_notifications_tab(
         &count_txt,
         Rect::new(count_right - 96.0, body.y, 96.0, 26.0),
         10.5,
-        Color::TEXT_MUTED.with_alpha(a),
+        t.text_muted.with_alpha(t.text_muted.a * a),
         FontKind::Mono,
         TextAlign::Right,
     );
@@ -999,16 +1020,20 @@ pub fn render_notifications_tab(
         gpu.fill_rounded_rect(
             clr_r,
             13.0,
-            Color::rgba(1.0, 1.0, 1.0, if clr_hov { 0.13 * a } else { 0.07 * a }),
+            if clr_hov {
+                t.surface_active.with_alpha(t.surface_active.a * a)
+            } else {
+                t.surface_hover.with_alpha(t.surface_hover.a * a)
+            },
         );
         draw_vector_icon(
             gpu,
             VectorIcon::Trash,
             Rect::new(clr_r.x + 8.0, clr_r.center_y() - 6.0, 12.0, 12.0),
             if clr_hov {
-                Color::TEXT_PRIMARY.with_alpha(a)
+                t.text_primary.with_alpha(t.text_primary.a * a)
             } else {
-                Color::TEXT_MUTED.with_alpha(a)
+                t.text_muted.with_alpha(t.text_muted.a * a)
             },
         );
         gpu.draw_text(
@@ -1016,9 +1041,9 @@ pub fn render_notifications_tab(
             Rect::new(clr_r.x + 22.0, clr_r.y, clr_r.w - 26.0, clr_r.h),
             10.2,
             if clr_hov {
-                Color::TEXT_PRIMARY.with_alpha(a)
+                t.text_primary.with_alpha(t.text_primary.a * a)
             } else {
-                Color::TEXT_SECONDARY.with_alpha(a)
+                t.text_secondary.with_alpha(t.text_secondary.a * a)
             },
             FontKind::BodyMedium,
             TextAlign::Left,
@@ -1030,13 +1055,13 @@ pub fn render_notifications_tab(
         ref_r.center_x(),
         ref_r.center_y(),
         13.0,
-        Color::rgba(1.0, 1.0, 1.0, 0.07 * a),
+        t.surface_hover.with_alpha(t.surface_hover.a * a),
     );
     draw_vector_icon(
         gpu,
         VectorIcon::Refresh,
         ref_r.inset(6.5),
-        Color::TEXT_SECONDARY.with_alpha(a),
+        t.text_secondary.with_alpha(t.text_secondary.a * a),
     );
     view.hit_map.push(ref_r, ZenithAction::RefreshNotifications);
 
@@ -1048,7 +1073,7 @@ pub fn render_notifications_tab(
             "Sin notificaciones recientes en Windows",
             Rect::new(body.x, list_top + 12.0, body.w, body.bottom() - list_top - 12.0),
             12.0,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Center,
         );
@@ -1074,7 +1099,11 @@ pub fn render_notifications_tab(
         gpu.fill_rounded_rect(
             rr,
             10.0,
-            Color::rgba(1.0, 1.0, 1.0, if hovered { 0.09 * a } else { 0.035 * a }),
+            if hovered {
+                t.surface_hover.with_alpha(t.surface_hover.a * a)
+            } else {
+                t.surface_subtle.with_alpha(t.surface_subtle.a * a)
+            },
         );
 
         let av_r = Rect::new(rr.x + 8.0, rr.center_y() - 13.0, 26.0, 26.0);
@@ -1088,9 +1117,9 @@ pub fn render_notifications_tab(
             })
             .is_some();
         if !drawn {
-            gpu.fill_rounded_rect(av_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.1 * a));
+            gpu.fill_rounded_rect(av_r, 8.0, t.surface_active.with_alpha(t.surface_active.a * a));
             let ch = n.app.chars().next().unwrap_or('W').to_string();
-            gpu.draw_text(&ch, av_r, 11.5, Color::TEXT_PRIMARY.with_alpha(a), FontKind::DisplaySemiBold, TextAlign::Center);
+            gpu.draw_text(&ch, av_r, 11.5, t.text_primary.with_alpha(t.text_primary.a * a), FontKind::DisplaySemiBold, TextAlign::Center);
         }
 
         let age_s = ((now_ms - n.timestamp_ms) / 1000).max(0);
@@ -1108,7 +1137,7 @@ pub fn render_notifications_tab(
             &format!("{} · {}", n.title, n.app),
             Rect::new(av_r.right() + 10.0, rr.y + 4.0, rr.w - 118.0, 18.0),
             11.5,
-            Color::TEXT_PRIMARY.with_alpha(0.95 * a),
+            t.text_primary.with_alpha(0.95 * a),
             FontKind::BodyMedium,
             TextAlign::Left,
         );
@@ -1116,7 +1145,7 @@ pub fn render_notifications_tab(
             &age_txt,
             Rect::new(del_r.x - 44.0, rr.y + 4.0, 40.0, 18.0),
             9.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Mono,
             TextAlign::Right,
         );
@@ -1125,7 +1154,7 @@ pub fn render_notifications_tab(
                 &n.body,
                 Rect::new(av_r.right() + 10.0, rr.y + 22.0, rr.w - 82.0, 16.0),
                 10.5,
-                Color::TEXT_SECONDARY.with_alpha(0.86 * a),
+                t.text_secondary.with_alpha(0.86 * a),
                 FontKind::Body,
                 TextAlign::Left,
             );
@@ -1145,7 +1174,7 @@ pub fn render_notifications_tab(
             if del_hov {
                 Color::DANGER.with_alpha(a)
             } else {
-                Color::TEXT_MUTED.with_alpha(0.8 * a)
+                t.text_muted.with_alpha(0.8 * a)
             },
         );
         view.hit_map.push(rr, ZenithAction::ClickNotification(idx));
@@ -1161,20 +1190,21 @@ pub fn render_shelf_tab(
     body: Rect,
     a: f32,
 ) {
+    let t = gpu.theme();
     // Top bar: Add files + count + Clear
     let add_r = Rect::new(body.x, body.y, 108.0, 26.0);
-    gpu.fill_rounded_rect(add_r, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.11 * a));
+    gpu.fill_rounded_rect(add_r, 13.0, t.surface_active.with_alpha(t.surface_active.a * a));
     draw_vector_icon(
         gpu,
         VectorIcon::Plus,
         Rect::new(add_r.x + 8.0, add_r.center_y() - 6.5, 13.0, 13.0),
-        Color::TEXT_PRIMARY.with_alpha(a),
+        t.text_primary.with_alpha(t.text_primary.a * a),
     );
     gpu.draw_text(
         "Añadir archivo",
         Rect::new(add_r.x + 24.0, add_r.y, add_r.w - 30.0, add_r.h),
         10.5,
-        Color::TEXT_PRIMARY.with_alpha(a),
+        t.text_primary.with_alpha(t.text_primary.a * a),
         FontKind::BodyMedium,
         TextAlign::Left,
     );
@@ -1182,18 +1212,18 @@ pub fn render_shelf_tab(
 
     if !snap.shelf_items.is_empty() {
         let clr_r = Rect::new(body.right() - 74.0, body.y, 74.0, 26.0);
-        gpu.fill_rounded_rect(clr_r, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.06 * a));
+        gpu.fill_rounded_rect(clr_r, 13.0, t.surface_hover.with_alpha(t.surface_hover.a * a));
         draw_vector_icon(
             gpu,
             VectorIcon::Trash,
             Rect::new(clr_r.x + 8.0, clr_r.center_y() - 6.0, 12.0, 12.0),
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
         );
         gpu.draw_text(
             "Vaciar",
             Rect::new(clr_r.x + 23.0, clr_r.y, clr_r.w - 28.0, clr_r.h),
             10.5,
-            Color::TEXT_SECONDARY.with_alpha(a),
+            t.text_secondary.with_alpha(t.text_secondary.a * a),
             FontKind::Body,
             TextAlign::Left,
         );
@@ -1208,20 +1238,20 @@ pub fn render_shelf_tab(
         gpu.stroke_rounded_rect(
             drop_zone,
             14.0,
-            Color::rgba(1.0, 1.0, 1.0, 0.14 * a),
+            t.hairline.with_alpha(t.hairline.a * 1.5 * a),
             1.2,
         );
         draw_vector_icon(
             gpu,
             VectorIcon::Folder,
             Rect::new(drop_zone.center_x() - 14.0, drop_zone.center_y() - 28.0, 28.0, 28.0),
-            Color::TEXT_MUTED.with_alpha(0.7 * a),
+            t.text_muted.with_alpha(0.7 * a),
         );
         gpu.draw_text(
             "Arrastra archivos aquí o pulsa «Añadir archivo»",
             Rect::new(drop_zone.x, drop_zone.center_y() + 8.0, drop_zone.w, 22.0),
             11.5,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Center,
         );
@@ -1240,7 +1270,16 @@ pub fn render_shelf_tab(
             break;
         }
         let rr = Rect::new(body.x, ry, body.w, row_h);
-        gpu.fill_rounded_rect(rr, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.04 * a));
+        let row_hov = view.hover == Some(ZenithAction::ShelfOpen(idx));
+        gpu.fill_rounded_rect(
+            rr,
+            10.0,
+            if row_hov {
+                t.surface_hover.with_alpha(t.surface_hover.a * a)
+            } else {
+                t.surface_subtle.with_alpha(t.surface_subtle.a * a)
+            },
+        );
 
         let icon_r = Rect::new(rr.x + 8.0, rr.center_y() - 11.0, 22.0, 22.0);
         let drawn = item
@@ -1253,7 +1292,7 @@ pub fn render_shelf_tab(
             })
             .is_some();
         if !drawn {
-            draw_vector_icon(gpu, VectorIcon::Folder, icon_r.inset(2.0), Color::TEXT_SECONDARY.with_alpha(a));
+            draw_vector_icon(gpu, VectorIcon::Folder, icon_r.inset(2.0), t.text_secondary.with_alpha(t.text_secondary.a * a));
         }
 
         let open_r = Rect::new(rr.x, rr.y, rr.w - 84.0, rr.h);
@@ -1262,7 +1301,7 @@ pub fn render_shelf_tab(
             Rect::new(icon_r.right() + 10.0, rr.y + 3.0, open_r.w - 48.0, 18.0),
             11.5,
             if item.exists {
-                Color::TEXT_PRIMARY.with_alpha(0.95 * a)
+                t.text_primary.with_alpha(0.95 * a)
             } else {
                 Color::DANGER.with_alpha(a)
             },
@@ -1282,7 +1321,7 @@ pub fn render_shelf_tab(
             &sub,
             Rect::new(icon_r.right() + 10.0, rr.y + 20.0, open_r.w - 48.0, 15.0),
             10.0,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Left,
         );
@@ -1296,37 +1335,22 @@ pub fn render_shelf_tab(
         let rev_hov = view.hover == Some(ZenithAction::ShelfReveal(idx));
         let del_hov = view.hover == Some(ZenithAction::ShelfRemove(idx));
         if copy_hov {
-            gpu.fill_circle(
-                copy_r.center_x(),
-                copy_r.center_y(),
-                10.5,
-                Color::rgba(1.0, 1.0, 1.0, 0.14 * a),
-            );
+            gpu.fill_circle(copy_r.center_x(), copy_r.center_y(), 10.5, t.surface_active.with_alpha(t.surface_active.a * a));
         }
         if rev_hov {
-            gpu.fill_circle(
-                rev_r.center_x(),
-                rev_r.center_y(),
-                10.5,
-                Color::rgba(1.0, 1.0, 1.0, 0.14 * a),
-            );
+            gpu.fill_circle(rev_r.center_x(), rev_r.center_y(), 10.5, t.surface_active.with_alpha(t.surface_active.a * a));
         }
         if del_hov {
-            gpu.fill_circle(
-                del_r.center_x(),
-                del_r.center_y(),
-                10.5,
-                Color::rgba(1.0, 0.35, 0.35, 0.24 * a),
-            );
+            gpu.fill_circle(del_r.center_x(), del_r.center_y(), 10.5, Color::rgba(1.0, 0.35, 0.35, 0.24 * a));
         }
         draw_vector_icon(
             gpu,
             VectorIcon::Copy,
             copy_r.inset(4.5),
             if copy_hov {
-                Color::TEXT_PRIMARY.with_alpha(a)
+                t.text_primary.with_alpha(t.text_primary.a * a)
             } else {
-                Color::TEXT_MUTED.with_alpha(a)
+                t.text_muted.with_alpha(t.text_muted.a * a)
             },
         );
         draw_vector_icon(
@@ -1334,9 +1358,9 @@ pub fn render_shelf_tab(
             VectorIcon::ExternalLink,
             rev_r.inset(4.5),
             if rev_hov {
-                Color::TEXT_PRIMARY.with_alpha(a)
+                t.text_primary.with_alpha(t.text_primary.a * a)
             } else {
-                Color::TEXT_MUTED.with_alpha(a)
+                t.text_muted.with_alpha(t.text_muted.a * a)
             },
         );
         draw_vector_icon(
@@ -1363,7 +1387,9 @@ pub fn render_chat_tab(
     snap: &AppSnapshot,
     body: Rect,
     a: f32,
+    cursor: Option<Point>,
 ) {
+    let t = gpu.theme();
     // Top bar: mode badge + New chat
     let mode_lbl = if snap.config.agy_mode == "deep" {
         "Modo: Profundo"
@@ -1371,24 +1397,24 @@ pub fn render_chat_tab(
         "Modo: Rápido"
     };
     let mode_r = Rect::new(body.x, body.y, 114.0, 24.0);
-    gpu.fill_rounded_rect(mode_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
+    gpu.fill_rounded_rect(mode_r, 12.0, t.surface_hover.with_alpha(t.surface_hover.a * a));
     gpu.draw_text(
         mode_lbl,
         mode_r,
         10.0,
-        Color::TEXT_SECONDARY.with_alpha(a),
+        t.text_secondary.with_alpha(t.text_secondary.a * a),
         FontKind::Mono,
         TextAlign::Center,
     );
     view.hit_map.push(mode_r, ZenithAction::ChatToggleMode);
 
     let new_r = Rect::new(body.right() - 88.0, body.y, 88.0, 24.0);
-    gpu.fill_rounded_rect(new_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.07 * a));
+    gpu.fill_rounded_rect(new_r, 12.0, t.surface_hover.with_alpha(t.surface_hover.a * a));
     gpu.draw_text(
         "Nuevo chat",
         new_r,
         10.0,
-        Color::TEXT_SECONDARY.with_alpha(a),
+        t.text_secondary.with_alpha(t.text_secondary.a * a),
         FontKind::Body,
         TextAlign::Center,
     );
@@ -1405,13 +1431,13 @@ pub fn render_chat_tab(
             gpu,
             VectorIcon::Sparkles,
             Rect::new(area.center_x() - 12.0, area.center_y() - 24.0, 24.0, 24.0),
-            Color::TEXT_MUTED.with_alpha(0.75 * a),
+            t.text_muted.with_alpha(0.75 * a),
         );
         gpu.draw_text(
             "Pregúntale algo a Antigravity o pide una acción del PC",
             Rect::new(area.x, area.center_y() + 6.0, area.w, 20.0),
             11.0,
-            Color::TEXT_MUTED.with_alpha(a),
+            t.text_muted.with_alpha(t.text_muted.a * a),
             FontKind::Body,
             TextAlign::Center,
         );
@@ -1473,18 +1499,18 @@ pub fn render_chat_tab(
                     bubble,
                     10.0,
                     if is_user {
-                        Color::from_rgb_f32(snap.accent.rgb, 0.25 * a)
+                        Color::from_rgb_f32(snap.accent.rgb, 0.24 * a)
                     } else if msg.role == "error" {
                         Color::DANGER.with_alpha(0.20 * a)
                     } else {
-                        Color::rgba(1.0, 1.0, 1.0, 0.06 * a)
+                        t.surface_subtle.with_alpha(t.surface_subtle.a * 1.25 * a)
                     },
                 );
                 gpu.draw_text_wrapped(
                     &msg.text,
                     bubble.inset(pad_in),
                     11.0,
-                    Color::TEXT_PRIMARY.with_alpha(0.95 * a),
+                    t.text_primary.with_alpha(0.95 * a),
                     FontKind::Body,
                     TextAlign::Left,
                 );
@@ -1499,7 +1525,7 @@ pub fn render_chat_tab(
                         if act.executed {
                             Color::OK.with_alpha(0.22 * a)
                         } else {
-                            Color::from_rgb_f32(snap.accent.rgb, 0.30 * a)
+                            Color::from_rgb_f32(snap.accent.rgb, 0.28 * a)
                         },
                     );
                     let lbl = if act.executed {
@@ -1511,7 +1537,7 @@ pub fn render_chat_tab(
                         &lbl,
                         ar,
                         9.8,
-                        Color::TEXT_PRIMARY.with_alpha(a),
+                        t.text_primary.with_alpha(t.text_primary.a * a),
                         FontKind::BodyMedium,
                         TextAlign::Center,
                     );
@@ -1525,12 +1551,12 @@ pub fn render_chat_tab(
         if let Some((sw, sh, st_txt)) = streaming_h {
             let br = Rect::new(area.x, my, sw, sh);
             if br.bottom() >= area.y - 20.0 && br.y <= area.bottom() + 20.0 {
-                gpu.fill_rounded_rect(br, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.05 * a));
+                gpu.fill_rounded_rect(br, 10.0, t.surface_subtle.with_alpha(t.surface_subtle.a * a));
                 gpu.draw_text_wrapped(
                     st_txt,
                     br.inset(pad_in),
                     11.0,
-                    Color::TEXT_SECONDARY.with_alpha(a),
+                    t.text_secondary.with_alpha(t.text_secondary.a * a),
                     FontKind::Body,
                     TextAlign::Left,
                 );
@@ -1539,16 +1565,17 @@ pub fn render_chat_tab(
         gpu.pop_clip();
 
         if view.chat_max_scroll > 1.0 && area.h > 12.0 && total_h > 1.0 {
-            let track_r = Rect::new(area.right() - 4.0, area.y + 2.0, 3.0, area.h - 4.0);
-            gpu.fill_rounded_rect(track_r, 1.5, Color::rgba(1.0, 1.0, 1.0, 0.08 * a));
-            let min_thumb = 20.0_f32.min(track_r.h);
-            let thumb_h = (track_r.h * (area.h / total_h)).clamp(min_thumb, track_r.h);
-            let frac = (view.chat_scroll / view.chat_max_scroll).clamp(0.0, 1.0);
-            let thumb_y = track_r.y + (track_r.h - thumb_h) * frac;
-            gpu.fill_rounded_rect(
-                Rect::new(track_r.x, thumb_y, track_r.w, thumb_h),
-                1.5,
-                Color::rgba(1.0, 1.0, 1.0, 0.34 * a),
+            let sb_hover = cursor
+                .map(|c| area.contains(c) && c.x >= area.right() - 18.0)
+                .unwrap_or(false);
+            let sb_alpha = view.chat_sb_alpha.value.clamp(0.0, 1.0) * a;
+            let track_r = Rect::new(area.right() - 6.0, area.y + 2.0, 6.0, area.h - 4.0);
+            gpu.draw_scrollbar(
+                track_r,
+                area.h / total_h,
+                view.chat_scroll / view.chat_max_scroll,
+                sb_alpha,
+                sb_hover,
             );
         }
     }
@@ -1558,7 +1585,11 @@ pub fn render_chat_tab(
     gpu.fill_rounded_rect(
         input_r,
         12.0,
-        Color::rgba(1.0, 1.0, 1.0, if view.chat_focused { 0.12 * a } else { 0.07 * a }),
+        if view.chat_focused {
+            t.surface_active.with_alpha(t.surface_active.a * a)
+        } else {
+            t.surface_hover.with_alpha(t.surface_hover.a * a)
+        },
     );
     let shown = if view.chat_input.is_empty() {
         "Escribe a Antigravity…".to_string()
@@ -1572,9 +1603,9 @@ pub fn render_chat_tab(
         Rect::new(input_r.x + 12.0, input_r.y, input_r.w - 20.0, input_r.h),
         11.5,
         if view.chat_input.is_empty() {
-            Color::TEXT_MUTED.with_alpha(a)
+            t.text_muted.with_alpha(t.text_muted.a * a)
         } else {
-            Color::TEXT_PRIMARY.with_alpha(a)
+            t.text_primary.with_alpha(t.text_primary.a * a)
         },
         FontKind::Body,
         TextAlign::Left,
@@ -1586,8 +1617,8 @@ pub fn render_chat_tab(
         send_r.center_x(),
         send_r.center_y(),
         16.0,
-        Color::from_rgb_f32(snap.accent.rgb, 0.88 * a),
+        Color::from_rgb_f32(snap.accent.rgb, 0.90 * a),
     );
-    draw_vector_icon(gpu, VectorIcon::Send, send_r.inset(8.0), Color::TEXT_PRIMARY.with_alpha(a));
+    draw_vector_icon(gpu, VectorIcon::Send, send_r.inset(8.0), t.on_accent.with_alpha(a));
     view.hit_map.push(send_r, ZenithAction::ChatSend);
 }
