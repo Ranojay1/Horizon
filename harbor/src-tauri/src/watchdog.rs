@@ -173,6 +173,9 @@ pub fn run_if_watchdog_mode() -> bool {
 
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                );
                 let _ = WaitForSingleObject(handle, INFINITE);
                 let _ = CloseHandle(handle);
             }

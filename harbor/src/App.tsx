@@ -27,11 +27,30 @@ import {
   VolumeX,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AudioPanel } from './components/AudioPanel'
-import { LauncherPanel, PhoneLinkCard } from './components/LauncherPanel'
-import { SettingsPanel } from './components/SettingsPanel'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useDockSettings } from './hooks/useDockSettings'
+
+const AudioPanel = lazy(() =>
+  import('./components/AudioPanel').then((m) => ({ default: m.AudioPanel })),
+)
+const LauncherPanel = lazy(() =>
+  import('./components/LauncherPanel').then((m) => ({ default: m.LauncherPanel })),
+)
+const PhoneLinkCard = lazy(() =>
+  import('./components/LauncherPanel').then((m) => ({ default: m.PhoneLinkCard })),
+)
+const SettingsPanel = lazy(() =>
+  import('./components/SettingsPanel').then((m) => ({ default: m.SettingsPanel })),
+)
 import { recordAppLaunch } from './utils/launcherEngine'
 import type {
   AudioState,
@@ -290,18 +309,28 @@ export function App() {
   }, [])
 
   // Refresh audio & battery status
+  const activePanelRef = useRef<ActivePanel>(activePanel)
+  activePanelRef.current = activePanel
+
   const refreshAudio = useCallback(async () => {
     try {
       const st = await invoke<AudioState>('get_audio_state')
-      setAudio(st)
+      setAudio((prev) =>
+        activePanelRef.current !== 'audio' &&
+        prev.volume === st.volume &&
+        prev.muted === st.muted &&
+        prev.sessions.length === st.sessions.length
+          ? prev
+          : st,
+      )
     } catch {
       // Ignore
     }
   }, [])
 
   useEffect(() => {
-    const startTimer = window.setTimeout(() => void refreshAudio(), activePanel === 'audio' ? 0 : 500)
-    const id = setInterval(() => void refreshAudio(), activePanel === 'audio' ? 1500 : 10000)
+    const startTimer = window.setTimeout(() => void refreshAudio(), activePanel === 'audio' ? 0 : 800)
+    const id = setInterval(() => void refreshAudio(), activePanel === 'audio' ? 1500 : 15000)
     return () => {
       window.clearTimeout(startTimer)
       clearInterval(id)
@@ -313,7 +342,15 @@ export function App() {
     const pollPower = async () => {
       try {
         const st = await invoke<PowerStatus>('get_power_status')
-        if (active) setPower(st)
+        if (active) {
+          setPower((prev) =>
+            prev.has_battery === st.has_battery &&
+            prev.percent === st.percent &&
+            prev.charging === st.charging
+              ? prev
+              : st,
+          )
+        }
       } catch {
         // Ignore
       }
@@ -335,13 +372,21 @@ export function App() {
         const status = await invoke<{ enabled: boolean; horizon: boolean; windows: boolean }>(
           'get_do_not_disturb',
         )
-        if (active) setDnd(status)
+        if (active) {
+          setDnd((prev) =>
+            prev.enabled === status.enabled &&
+            prev.horizon === status.horizon &&
+            prev.windows === status.windows
+              ? prev
+              : status,
+          )
+        }
       } catch {
         // Ignore
       }
     }
     void syncDnd()
-    const id = window.setInterval(() => void syncDnd(), 1500)
+    const id = window.setInterval(() => void syncDnd(), 3000)
     return () => {
       active = false
       window.clearInterval(id)
@@ -863,12 +908,19 @@ export function App() {
     }
   }
 
+  const mouseMoveRafRef = useRef<number | null>(null)
   const onDockMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const el = dockRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    el.style.setProperty('--mx', `${e.clientX - rect.left}px`)
-    el.style.setProperty('--my', `${e.clientY - rect.top}px`)
+    const clientX = e.clientX
+    const clientY = e.clientY
+    if (mouseMoveRafRef.current !== null) return
+    mouseMoveRafRef.current = window.requestAnimationFrame(() => {
+      mouseMoveRafRef.current = null
+      const el = dockRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      el.style.setProperty('--mx', `${Math.round(clientX - rect.left)}px`)
+      el.style.setProperty('--my', `${Math.round(clientY - rect.top)}px`)
+    })
   }
 
   const VolumeGlyph =
@@ -934,11 +986,12 @@ export function App() {
                   <AnimatePresence mode="wait" initial={false}>
                     <motion.div
                       key={activePanel}
-                      initial={{ opacity: 0, y: 5, filter: 'blur(4px)' }}
-                      animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-                      exit={{ opacity: 0, y: -4, filter: 'blur(3px)' }}
+                      initial={{ opacity: 0, y: 5 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }}
                       transition={{ duration: 0.11, ease: 'easeOut' }}
                     >
+                      <Suspense fallback={null}>
                       {activePanel === 'launcher' && (
                         <LauncherPanel
                           openWindows={windows}
@@ -989,6 +1042,7 @@ export function App() {
                           onClose={closeActivePanel}
                         />
                       )}
+                      </Suspense>
                     </motion.div>
                   </AnimatePresence>
                 </motion.div>
@@ -998,11 +1052,13 @@ export function App() {
                     settings.showPhoneLink &&
                     phoneLink?.available && (
                       <div key="phone-link-satellite" className="pointer-events-auto shrink-0">
-                        <PhoneLinkCard
-                          phoneLink={phoneLink}
-                          jellyPreset={settings.jellyPreset}
-                          onClose={closeActivePanel}
-                        />
+                        <Suspense fallback={null}>
+                          <PhoneLinkCard
+                            phoneLink={phoneLink}
+                            jellyPreset={settings.jellyPreset}
+                            onClose={closeActivePanel}
+                          />
+                        </Suspense>
                       </div>
                     )}
                 </AnimatePresence>
@@ -1893,17 +1949,15 @@ function HoverMorphPopover({
                 ref={(node) => {
                   if (node) activeContentRef.current = node
                 }}
-                initial={{ opacity: 0, scale: 0.96, filter: 'blur(4px)' }}
+                initial={{ opacity: 0, scale: 0.96 }}
                 animate={{
                   opacity: 1,
                   scale: 1,
-                  filter: 'blur(0px)',
                   transition: { duration: 0.16, ease: [0.22, 1, 0.36, 1] },
                 }}
                 exit={{
                   opacity: 0,
                   scale: 0.96,
-                  filter: 'blur(3px)',
                   transition: { duration: 0.1, ease: 'easeOut' },
                 }}
                 className={

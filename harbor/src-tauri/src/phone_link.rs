@@ -492,6 +492,10 @@ pub async fn open_phone_link_uri(uri: String) -> Result<(), String> {
                 return Err("URI de Enlace Móvil no válida".to_string());
             }
 
+            if crate::mem_opt::explorer_shell_execute("open", trimmed, None, None) {
+                return Ok(());
+            }
+
             let op: Vec<u16> = OsStr::new("open")
                 .encode_wide()
                 .chain(std::iter::once(0))

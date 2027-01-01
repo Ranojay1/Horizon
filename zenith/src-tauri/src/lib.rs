@@ -5,6 +5,7 @@ mod calendar;
 mod call;
 mod discord_rpc;
 mod media;
+mod mem_opt;
 mod notifications;
 mod overlay;
 mod screen;
@@ -52,6 +53,8 @@ pub fn run() {
     if !acquire_single_instance() {
         return;
     }
+
+    mem_opt::init_compact_async_runtime();
 
     tauri::Builder::default()
         .setup(|app| {

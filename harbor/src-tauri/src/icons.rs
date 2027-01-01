@@ -122,6 +122,7 @@ mod win_impl {
                 let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.set_depth(png::BitDepth::Eight);
+                encoder.set_compression(png::Compression::Best);
                 let mut writer = encoder.write_header().ok()?;
                 writer.write_image_data(&pixels).ok()?;
             }
@@ -249,6 +250,7 @@ mod win_impl {
                     let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
                     encoder.set_color(png::ColorType::Rgba);
                     encoder.set_depth(png::BitDepth::Eight);
+                    encoder.set_compression(png::Compression::Best);
                     let mut writer = encoder.write_header().ok()?;
                     writer.write_image_data(&pixels).ok()?;
                 }
@@ -762,6 +764,9 @@ pub fn get_icon_for_path(path: &str) -> Option<String> {
     let extracted: Option<String> = None;
 
     if let Ok(mut guard) = cache().lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
         guard.insert(key, extracted.clone());
     }
     extracted
@@ -826,6 +831,9 @@ pub fn get_icon_for_window(
     let extracted: Option<String> = None;
 
     if let Ok(mut guard) = cache().lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
         guard.insert(key, extracted.clone());
     }
     extracted

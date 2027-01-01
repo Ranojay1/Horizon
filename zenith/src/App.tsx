@@ -47,20 +47,42 @@ import {
   VideoOff,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AntigravityChatTab, type TimerActionBridge } from './components/AntigravityChatTab'
-import { ClockCalendarTab } from './components/ClockCalendarTab'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { TimerActionBridge } from './components/AntigravityChatTab'
 import { MediaScrubber } from './components/MediaScrubber'
-import { type MediaState, MusicLyricsTab } from './components/MusicLyricsTab'
-import { type NotificationItem, NotificationsTab } from './components/NotificationsTab'
-import { type AgyModel, SettingsOverlay } from './components/SettingsOverlay'
-import { type ShelfItem, ShelfTab } from './components/ShelfTab'
+import type { MediaState } from './components/MusicLyricsTab'
+import type { NotificationItem } from './components/NotificationsTab'
+import type { AgyModel } from './components/SettingsOverlay'
+import type { ShelfItem } from './components/ShelfTab'
 import {
-  SystemWeatherTab,
   type WeatherData,
   WeatherIcon,
 } from './components/SystemWeatherTab'
-import { TimersTab } from './components/TimersTab'
+
+const AntigravityChatTab = lazy(() =>
+  import('./components/AntigravityChatTab').then((m) => ({ default: m.AntigravityChatTab })),
+)
+const ClockCalendarTab = lazy(() =>
+  import('./components/ClockCalendarTab').then((m) => ({ default: m.ClockCalendarTab })),
+)
+const MusicLyricsTab = lazy(() =>
+  import('./components/MusicLyricsTab').then((m) => ({ default: m.MusicLyricsTab })),
+)
+const NotificationsTab = lazy(() =>
+  import('./components/NotificationsTab').then((m) => ({ default: m.NotificationsTab })),
+)
+const SettingsOverlay = lazy(() =>
+  import('./components/SettingsOverlay').then((m) => ({ default: m.SettingsOverlay })),
+)
+const ShelfTab = lazy(() =>
+  import('./components/ShelfTab').then((m) => ({ default: m.ShelfTab })),
+)
+const SystemWeatherTab = lazy(() =>
+  import('./components/SystemWeatherTab').then((m) => ({ default: m.SystemWeatherTab })),
+)
+const TimersTab = lazy(() =>
+  import('./components/TimersTab').then((m) => ({ default: m.TimersTab })),
+)
 import { useCalendarEvents } from './hooks/useCalendarEvents'
 import { useLyrics } from './hooks/useLyrics'
 import { type JellyPreset, type WidgetId, useSettings } from './hooks/useSettings'
@@ -517,25 +539,24 @@ export function App() {
   )
 
   useEffect(() => {
-    const id = window.setInterval(() => {
-      void invoke<{
-        action?: string
-        seconds?: number
-        label?: string
-      } | null>('poll_external_timer_cmd')
-        .then((cmd) => {
-          if (!cmd || !cmd.action) return
-          if (cmd.action === 'start') {
-            timer.startCustom(cmd.seconds ?? 300, cmd.label)
-          } else if (cmd.action === 'pause') {
-            timer.pause()
-          } else if (cmd.action === 'stop') {
-            timer.stop()
-          }
-        })
-        .catch(() => {})
-    }, 2500)
-    return () => window.clearInterval(id)
+    const unlistenPromise = listen<{
+      action?: string
+      seconds?: number
+      label?: string
+    }>('external-timer-cmd', (ev) => {
+      const cmd = ev.payload
+      if (!cmd || !cmd.action) return
+      if (cmd.action === 'start') {
+        timer.startCustom(cmd.seconds ?? 300, cmd.label)
+      } else if (cmd.action === 'pause') {
+        timer.pause()
+      } else if (cmd.action === 'stop') {
+        timer.stop()
+      }
+    })
+    return () => {
+      void unlistenPromise.then((u) => u())
+    }
   }, [timer])
 
   const lyricsState = useLyrics(
@@ -786,7 +807,7 @@ export function App() {
       }
     }
     const startTimer = window.setTimeout(() => void pollBt(), 2000)
-    const id = setInterval(() => void pollBt(), 15000)
+    const id = setInterval(() => void pollBt(), 30000)
     return () => {
       active = false
       window.clearTimeout(startTimer)
@@ -1947,12 +1968,19 @@ export function App() {
     })
   }
 
+  const mouseMoveRafRef = useRef<number | null>(null)
   const onMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const el = cardRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    el.style.setProperty('--mx', `${e.clientX - rect.left}px`)
-    el.style.setProperty('--my', `${e.clientY - rect.top}px`)
+    const clientX = e.clientX
+    const clientY = e.clientY
+    if (mouseMoveRafRef.current !== null) return
+    mouseMoveRafRef.current = window.requestAnimationFrame(() => {
+      mouseMoveRafRef.current = null
+      const el = cardRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      el.style.setProperty('--mx', `${Math.round(clientX - rect.left)}px`)
+      el.style.setProperty('--my', `${Math.round(clientY - rect.top)}px`)
+    })
   }
 
   const shortTime = now.toLocaleTimeString('es-ES', {
@@ -3105,9 +3133,9 @@ export function App() {
                     <AnimatePresence mode="wait" initial={false}>
                       <motion.span
                         key={`${lyricsState.activeIndex}-${lyricsState.currentLine}`}
-                        initial={{ opacity: 0, y: 10, filter: 'blur(4px)' }}
-                        animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-                        exit={{ opacity: 0, y: -10, filter: 'blur(4px)' }}
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -10 }}
                         transition={{ type: 'spring', stiffness: 360, damping: 26 }}
                         className="block w-full truncate text-center text-[11.5px] font-medium text-white/95"
                       >
@@ -3278,8 +3306,14 @@ export function App() {
                 visiblePages.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
               }`}
             >
-              {visiblePages.map((p, idx) => (
+              {visiblePages.map((p, idx) => {
+                const shouldMountPage =
+                  ((carouselVisible || expanded) && Math.abs(idx - pageIndex) <= 1) ||
+                  (p.id === 'chat' && agyStreaming)
+                return (
                 <PageSlide key={p.id} index={idx} trackX={trackX}>
+                  {!shouldMountPage ? null : (
+                  <Suspense fallback={null}>
                   {p.id === 'clock' ? (
                     <ClockCalendarTab
                       now={now}
@@ -3377,14 +3411,18 @@ export function App() {
                       onClearAll={handleClearHistory}
                     />
                   )}
+                  </Suspense>
+                  )}
                 </PageSlide>
-              ))}
+                )
+              })}
             </motion.div>
           </div>
 
           {/* Settings Overlay */}
           <AnimatePresence>
             {settingsOpen && (
+              <Suspense fallback={null}>
               <SettingsOverlay
                 settings={settings}
                 onUpdate={updateSetting}
@@ -3420,6 +3458,7 @@ export function App() {
                 onConnectDiscordRpc={() => void handleConnectDiscordRpc()}
                 onDisconnectDiscordRpc={() => void handleDisconnectDiscordRpc()}
               />
+              </Suspense>
             )}
           </AnimatePresence>
 

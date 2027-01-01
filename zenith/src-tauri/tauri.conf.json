@@ -23,7 +23,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
-        "additionalBrowserArgs": "--no-first-run --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --no-pings --disable-features=Translate,OptimizationHints,MediaRouter --js-flags=--max-old-space-size=64"
+        "additionalBrowserArgs": "--no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --no-pings --disable-breakpad --disable-crash-reporter --disable-domain-reliability --disable-client-side-phishing-detection --disable-speech-api --disable-spell-checking --disable-hang-monitor --metrics-recording-only --renderer-process-limit=1 --disable-site-isolation-trials --disk-cache-size=1048576 --media-cache-size=1048576 --gpu-program-cache-size-kb=512 --disable-features=Translate,OptimizationHints,MediaRouter,IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,BackForwardCache,AudioServiceOutOfProcess,InterestFeedContentSuggestions,AutofillServerCommunication,Prerender2 --js-flags=--max-old-space-size=28,--max-semi-space-size=1,--optimize-for-size"
       }
     ],
     "security": {

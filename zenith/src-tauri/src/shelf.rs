@@ -785,6 +785,9 @@ pub fn open_shelf_item(path: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        if crate::mem_opt::explorer_shell_execute("open", trimmed, None, None) {
+            return Ok(());
+        }
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HWND;

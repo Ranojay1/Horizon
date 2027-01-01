@@ -392,6 +392,7 @@ pub fn start_fullscreen_watcher(app: AppHandle) {
         let mut peek_started: Option<Instant> = None;
         let mut last_pill_hover = false;
         let mut cached_mode = HideMode::None;
+        let mut mem_optimizer = crate::mem_opt::IdleMemoryOptimizer::new();
         let mut tick: u32 = 0;
 
         loop {
@@ -529,6 +530,21 @@ pub fn start_fullscreen_watcher(app: AppHandle) {
             if pill_hover != last_pill_hover {
                 last_pill_hover = pill_hover;
                 let _ = app.emit("pill-hover", pill_hover);
+            }
+
+            if tick % 20 == 0 {
+                if let Some(cmd) = crate::antigravity::poll_external_timer_cmd() {
+                    let _ = app.emit("external-timer-cmd", cmd);
+                }
+            }
+
+            mem_optimizer.on_tick(
+                &window,
+                interactive_open || pill_hover || within_force || peek_started.is_some(),
+            );
+
+            if tick % 40 == 0 && !EXPANDED.load(Ordering::Relaxed) {
+                tauri::async_runtime::spawn(crate::antigravity::reap_idle_agy_worker());
             }
         }
     });

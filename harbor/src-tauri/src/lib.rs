@@ -4,6 +4,7 @@ mod audio;
 mod hotkey;
 mod icons;
 mod launcher;
+mod mem_opt;
 mod overlay;
 mod phone_link;
 mod screen;
@@ -25,6 +26,8 @@ pub fn run() {
     if !watchdog::acquire_single_instance() {
         return;
     }
+
+    mem_opt::init_compact_async_runtime();
     // Guarantee the native Windows taskbar is always restored even on an unexpected panic
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

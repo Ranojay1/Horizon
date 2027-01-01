@@ -758,10 +758,21 @@ pub fn start_dock_watcher(app: AppHandle) {
         let mut was_inside_dock = false;
         let mut cached_fullscreen = false;
         let mut cached_overlapped = false;
+        let mut near_bottom_zone = false;
+        let mut mem_optimizer = crate::mem_opt::IdleMemoryOptimizer::new();
         let mut tick: u32 = 0;
 
         loop {
-            let sleep_ms = if last_visible == Some(false) { 66 } else { 33 };
+            let is_fast = was_inside_dock
+                || near_bottom_zone
+                || LAUNCHER_OPEN.load(Ordering::Relaxed);
+            let sleep_ms = if is_fast {
+                33
+            } else if last_visible == Some(false) {
+                90
+            } else {
+                80
+            };
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             tick = tick.wrapping_add(1);
 
@@ -918,10 +929,20 @@ pub fn start_dock_watcher(app: AppHandle) {
             }
 
             let inside_now = should_show && (in_dock || in_panel);
+            near_bottom_zone = ly >= (win_h - bounds.dock_h - 90.0).max(0.0) || bounds.panel_open;
             if was_inside_dock && !inside_now && !modal_panel_open {
                 let _ = app.emit("dock-clear-hover", ());
             }
             was_inside_dock = inside_now;
+
+            mem_optimizer.on_tick(
+                &window,
+                inside_now || bounds.panel_open || within_grace || LAUNCHER_OPEN.load(Ordering::Relaxed),
+            );
+
+            if tick % 40 == 0 && !bounds.panel_open && !LAUNCHER_OPEN.load(Ordering::Relaxed) {
+                tauri::async_runtime::spawn(crate::antigravity::reap_idle_agy_worker());
+            }
 
             if last_visible != Some(should_show) {
                 last_visible = Some(should_show);

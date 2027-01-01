@@ -28,8 +28,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { AgyQuickChat } from './AgyQuickChat'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+
+const AgyQuickChat = lazy(() =>
+  import('./AgyQuickChat').then((m) => ({ default: m.AgyQuickChat })),
+)
 import type {
   JellyPreset,
   LauncherApp,
@@ -110,6 +113,7 @@ export function PhoneLinkCard({
       .catch(() => { })
     return () => {
       active = false
+      cachedPhoneApps = null
     }
   }, [])
 
@@ -976,16 +980,18 @@ export function LauncherPanel({
 
   if (agyOpen) {
     return (
-      <AgyQuickChat
-        initialPrompt={agyInitialPrompt}
-        onCaptureGuard={onCaptureGuard}
-        onBack={() => {
-          setAgyOpen(false)
-          setAgyInitialPrompt(null)
-          window.setTimeout(() => inputRef.current?.focus(), 30)
-        }}
-        onClose={onClose}
-      />
+      <Suspense fallback={null}>
+        <AgyQuickChat
+          initialPrompt={agyInitialPrompt}
+          onCaptureGuard={onCaptureGuard}
+          onBack={() => {
+            setAgyOpen(false)
+            setAgyInitialPrompt(null)
+            window.setTimeout(() => inputRef.current?.focus(), 30)
+          }}
+          onClose={onClose}
+        />
+      </Suspense>
     )
   }
 

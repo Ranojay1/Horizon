@@ -1270,6 +1270,9 @@ fn find_start_menu_shortcut(needles: &[String]) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn shell_open_uri(uri: &str) {
+    if crate::mem_opt::explorer_shell_execute("open", uri, None, None) {
+        return;
+    }
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

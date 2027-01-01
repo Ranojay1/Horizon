@@ -1210,6 +1210,9 @@ mod pc_win {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        if crate::mem_opt::explorer_shell_execute("open", target, None, None) {
+            return Ok(());
+        }
         unsafe {
             let h = ShellExecuteW(
                 HWND::default(),
@@ -1618,39 +1621,21 @@ pub async fn warm_agy_worker(
     mode: Option<String>,
     auto_approve: Option<bool>,
 ) -> Result<(), String> {
-    let (eff_model, eff_effort) = resolve_model_and_effort(model, mode);
-    let eff_auto = auto_approve.unwrap_or(true);
-    let clean_conv = conversation_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let _ = (app, conversation_id, model, mode, auto_approve);
+    Ok(())
+}
 
+pub async fn reap_idle_agy_worker() {
     let mut guard = worker_slot().lock().await;
-    if let Some(ref mut existing) = *guard {
-        if worker_matches_request(
-            existing,
-            &eff_model,
-            eff_effort.as_deref(),
-            eff_auto,
-            clean_conv.as_deref(),
-        )
-        .await
-        {
-            return Ok(());
+    let is_idle = match guard.as_ref() {
+        Some(w) => !w.turn_pending.load(Ordering::SeqCst),
+        None => false,
+    };
+    if is_idle {
+        if let Some(old) = guard.take() {
+            kill_worker(old).await;
         }
     }
-    if let Some(old) = guard.take() {
-        kill_worker(old).await;
-    }
-
-    let fresh = spawn_worker(
-        app,
-        &eff_model,
-        eff_effort.as_deref(),
-        eff_auto,
-        clean_conv.as_deref(),
-    )?;
-    *guard = Some(fresh);
-    Ok(())
 }
 
 #[tauri::command]
@@ -1688,8 +1673,7 @@ pub async fn reset_agy_worker(
     mode: Option<String>,
     auto_approve: Option<bool>,
 ) -> Result<(), String> {
-    let (eff_model, eff_effort) = resolve_model_and_effort(model, mode);
-    let eff_auto = auto_approve.unwrap_or(true);
+    let _ = (app, model, mode, auto_approve);
     clear_live_state(None);
     if let Ok(mut st) = live_state().lock() {
         st.conversation_id = None;
@@ -1698,9 +1682,6 @@ pub async fn reset_agy_worker(
     if let Some(old) = guard.take() {
         old.turn_pending.store(false, Ordering::SeqCst);
         kill_worker(old).await;
-    }
-    if let Ok(fresh) = spawn_worker(app, &eff_model, eff_effort.as_deref(), eff_auto, None) {
-        *guard = Some(fresh);
     }
     Ok(())
 }

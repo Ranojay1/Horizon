@@ -630,6 +630,17 @@ mod win_impl {
         if !updater.is_file() {
             return false;
         }
+        if let Some(updater_str) = updater.to_str() {
+            let arg_line = format!("--processStart \"{}\"", file_name);
+            if crate::mem_opt::explorer_shell_execute(
+                "open",
+                updater_str,
+                Some(&arg_line),
+                app_root.to_str(),
+            ) {
+                return true;
+            }
+        }
         std::process::Command::new(&updater)
             .args(["--processStart", file_name])
             .current_dir(app_root)
@@ -638,9 +649,12 @@ mod win_impl {
             .is_ok()
     }
 
-    /// Launches a target natively via ShellExecuteW (`"open"` or `"runas"` for Admin),
-    /// with parent working-directory preservation for local executables and zero File Explorer fallbacks.
+    /// Launches a target via Explorer Desktop COM (`IShellDispatch2::ShellExecute`) so spawned apps
+    /// do not inherit Harbor's process group / Task Manager row, falling back to `ShellExecuteW`.
     fn shell_execute(verb: &str, target: &str, work_dir: Option<&str>) -> bool {
+        if crate::mem_opt::explorer_shell_execute(verb, target, None, work_dir) {
+            return true;
+        }
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
